@@ -85,6 +85,15 @@ python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
    `http://plotter-esp32.local` (mDNS). Comandos serie: `wifi | info |
    borrar | token | ayuda`.
 
+## Firmware GRBL del UNO (grbl-servo 1.1f)
+
+El UNO corre **grbl-servo**, GRBL 1.1f adaptado para plotters con servo
+de pluma (ver `FIRMWARE_GRBL.md`). El `.hex` listo para flashear está
+en `firmware/grbl_v1.1f_Servo.hex`. El recorrido del servo se ajusta
+con dos parámetros en `cpu_map.h`: `SPINDLE_PWM_MIN_VALUE` (7 = 0,5 ms)
+y `SPINDLE_PWM_MAX_VALUE` (38 = 2,5 ms); con `$30=255` el rango de S
+es 0–255, `M3S0` activa el servo y `M5` lo suelta.
+
 ## Esquema de conexiones (CNC Shield V3)
 
 ![Esquema de conexiones](esquema-conexiones.png)
