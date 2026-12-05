@@ -1,14 +1,15 @@
-# Puente ESP32 → Arduino UNO con GRBL 1.1 — v2.4 FINAL
+# Puente ESP32 → Arduino UNO con GRBL 1.1
 
 Servidor (internet) → MQTT → ESP32 → Serial2 (115200) → Arduino UNO con GRBL 1.1.
 
-## Qué es esta versión
+## Qué es
 
-La v2.3 fue revisada por Claude, DeepSeek y Gemini: las tres dijeron **NO APTO**.
-Esta v2.4 es la versión definitiva que fusiona las tres correcciones, verificada
-por Muse: el sketch compila limpio (1,013,085 bytes, 77% de flash; 59,304
-bytes, 18% de RAM) y el remitente pasa las pruebas de validación. **Revisión
-de código; no probada en hardware real.**
+Un puente para mandar G-code desde un servidor por internet hasta el Arduino
+del plotter, pasando por una ESP32. Revisado por Claude, DeepSeek y Gemini
+y corregido con las tres revisiones; verificado por Muse: el sketch compila
+limpio (1,013,085 bytes, 77% de flash; 59,304 bytes, 18% de RAM) y el
+remitente pasa las pruebas de validación. **Revisión de código; no probada
+en hardware real.**
 
 ## Archivos
 
@@ -16,7 +17,7 @@ de código; no probada en hardware real.**
 - `enviar_gcode.py` — remitente en Python (PC/servidor → MQTT → ESP32)
 - `README.md` — este archivo
 
-## Lo que cambió frente a la v2.3
+## Qué trae el puente
 
 - **Panel con token.** Ya no hay rutas abiertas. Al primer arranque la ESP32
   genera un token por dispositivo, lo guarda en Preferences y lo imprime **una
@@ -85,14 +86,20 @@ python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
    `http://plotter-esp32.local` (mDNS). Comandos serie: `wifi | info |
    borrar | token | ayuda`.
 
-## Firmware GRBL del UNO (grbl-servo 1.1f)
+## Firmware GRBL del UNO (Grbl_Pen_Servo 1.1f)
 
-El UNO corre **grbl-servo**, GRBL 1.1f adaptado para plotters con servo
-de pluma (ver `FIRMWARE_GRBL.md`). El `.hex` listo para flashear está
-en `firmware/grbl_v1.1f_Servo.hex`. El recorrido del servo se ajusta
-con dos parámetros en `cpu_map.h`: `SPINDLE_PWM_MIN_VALUE` (7 = 0,5 ms)
-y `SPINDLE_PWM_MAX_VALUE` (38 = 2,5 ms); con `$30=255` el rango de S
-es 0–255, `M3S0` activa el servo y `M5` lo suelta.
+El UNO corre **Grbl_Pen_Servo**, GRBL 1.1f adaptado para plotters con servo
+de pluma, del repositorio https://github.com/bdring/Grbl_Pen_Servo
+(proyecto Buildlog.net, "The Polar Coaster"). Es el software instalado en
+el Arduino de este plotter: reporta `Grbl 1.1f` con fecha de compilación
+`20170801`. La pluma se mueve con **Z** (Z mayor que 0 arriba, Z en 0 o
+menos abajo), no con `M3 S…`; el recorrido del servo se ajusta con dos
+parámetros en `spindle_control.c:47-48`: `PEN_SERVO_DOWN` (31) y
+`PEN_SERVO_UP` (16). El `.hex` listo para flashear está en
+`firmware/grbl_v1.1f_Pen_Servo.hex`. Todo el detalle está en
+`FIRMWARE_GRBL.md`, incluido el otro candidato (cprezzi/grbl-servo,
+`firmware/grbl_v1.1f_Servo.hex`), que mueve la pluma con `M3 S…` y no
+coincide con la fecha de este Arduino.
 
 ## Esquema de conexiones (CNC Shield V3)
 
@@ -103,7 +110,7 @@ El esquema completo está en `CONEXIONES.md` y en `esquema-conexiones.svg`
 UNO por D0/D1 a través de un conversor de nivel; el UNO lleva el CNC Shield
 V3 con drivers A4988/DRV8825 en X e Y; la pluma es un servo SG90 en el
 header Z+ (D11, PWM del husillo en GRBL 1.1); los finales de carrera van a
-X− (D9) e Y− (D10). **El servo necesita grbl-servo** (el PWM de GRBL 1.1
+X− (D9) e Y− (D10). **El servo necesita Grbl_Pen_Servo** (el PWM de GRBL 1.1
 es de 1 kHz y un servo RC necesita ~50 Hz): con GRBL de serie no se mueve.
 
 ## Hardware obligatorio (el sketch no lo corrige)

@@ -2,8 +2,8 @@
 
 ![Esquema de conexiones](esquema-conexiones.png)
 
-Diagrama completo del plotter: ESP32 (puente v2.4) → Arduino UNO R3 con
-GRBL 1.1h → CNC Shield V3 → motores X/Y y servo de pluma. La fuente del
+Diagrama completo del plotter: ESP32 (puente) → Arduino UNO R3 con
+GRBL 1.1f → CNC Shield V3 → motores X/Y y servo de pluma. La fuente del
 diagrama es `esquema-conexiones.svg` (editable con cualquier editor de SVG).
 
 ## ESP32 ↔ Arduino UNO (por conversor de nivel)
@@ -70,17 +70,19 @@ conectas el servo a SpnEn tampoco se mueve.
 
 GRBL 1.1 de serie genera el PWM del husillo a **1 kHz**; un servo RC
 necesita **~50 Hz (pulsos de 1–2 ms)**. Con GRBL de serie el servo no
-se mueve. Dos opciones:
+se mueve. El firmware instalado en este Arduino es **Grbl_Pen_Servo**
+(https://github.com/bdring/Grbl_Pen_Servo), GRBL 1.1f con fecha de
+compilación 20170801: el servo va al header Z+ (D11, 61 Hz) y la pluma
+se mueve con **Z** (Z mayor que 0 arriba, Z en 0 o menos abajo); el
+recorrido se ajusta con `PEN_SERVO_DOWN` (31) y `PEN_SERVO_UP` (16)
+en `spindle_control.c:47-48`. `M3`/`M5` solo encienden el pin D12 y no
+mueven la pluma. Otra opción, si algún día se cambia de firmware, es
+**grbl-servo** (cprezzi/grbl-servo), que mueve la pluma con `M3 S…`,
+o un convertidor PWM→servo entre el header Z+ y el servo. Detalle
+completo en `FIRMWARE_GRBL.md`.
 
-1. **grbl-servo** (cprezzi/grbl-servo): versión de GRBL 1.1f con el PWM
-   del husillo adaptado a servo (61 Hz, 0,5–2,5 ms). El servo va al
-   header Z+ (D11) y se controla con `M3 S…` (baja/sube la pluma) y
-   `M5` (la suelta). **Calibra los valores S con tu montaje** (el
-   sentido depende de cómo quede el brazo).
-2. Convertidor PWM→servo entre el header Z+ y el servo.
-
-El remitente `enviar_gcode.py` de la v2.4 **no bloquea M3/M5** (solo
-M0/M1 están prohibidos), así que el G-code con la pluma pasa tal cual.
+El remitente `enviar_gcode.py` **no bloquea M3/M5** (solo M0/M1 están
+prohibidos), así que el G-code con la pluma pasa tal cual.
 
 ## Ajustes de GRBL que tocan este esquema
 
@@ -90,6 +92,7 @@ M0/M1 están prohibidos), así que el G-code con la pluma pasa tal cual.
 - `$100` / `$101`: pasos/mm de X e Y, según tu mecánica
   (pasos por vuelta × microstepping / mm por vuelta). Hay que calibrarlos.
 - `$3`: invierte la dirección de un eje si se mueve al revés.
-- `$30` / `$31`: rango de velocidad del husillo; con grbl-servo define
-  el recorrido del servo.
+- `$30` / `$31`: rango de velocidad del husillo; con Grbl_Pen_Servo no
+  mueven la pluma (el recorrido del servo lo definen `PEN_SERVO_DOWN` y
+  `PEN_SERVO_UP`).
 - `$32=0`: modo láser apagado (es un plotter de pluma, no un láser).
