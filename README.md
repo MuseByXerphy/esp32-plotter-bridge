@@ -85,6 +85,18 @@ python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
    `http://plotter-esp32.local` (mDNS). Comandos serie: `wifi | info |
    borrar | token | ayuda`.
 
+## Esquema de conexiones (CNC Shield V3)
+
+![Esquema de conexiones](esquema-conexiones.png)
+
+El esquema completo está en `CONEXIONES.md` y en `esquema-conexiones.svg`
+(fuente editable). Resumen: la ESP32 habla por Serial2 (GPIO16/17) con el
+UNO por D0/D1 a través de un conversor de nivel; el UNO lleva el CNC Shield
+V3 con drivers A4988/DRV8825 en X e Y; la pluma es un servo SG90 en el
+header Z+ (D11, PWM del husillo en GRBL 1.1); los finales de carrera van a
+X− (D9) e Y− (D10). **El servo necesita grbl-servo** (el PWM de GRBL 1.1
+es de 1 kHz y un servo RC necesita ~50 Hz): con GRBL de serie no se mueve.
+
 ## Hardware obligatorio (el sketch no lo corrige)
 
 - UNO TX (pin 1, 5 V) → conversor de nivel o divisor 1k/2k → ESP32 RX2 (GPIO16).
