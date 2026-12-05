@@ -1,0 +1,5 @@
+esp32_plotter_bridge/build/
+*.bin
+*.elf
+*.map
+__pycache__/
