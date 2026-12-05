@@ -15,6 +15,29 @@ fuente original (cprezzi/grbl-servo, rama principal), con avr-gcc 7.3.0
 para ATmega328P a 16 MHz. Verificado: el binario contiene el saludo
 `Grbl 1.1f ['$' for help]` y `[VER:1.1f.20170302:`.
 
+## Cómo saber cuál tienes instalado
+
+El saludo `Grbl 1.1f ['$' for help]` es **igual** en los dos, así que
+no distingue nada. Lo que los distingue es la fecha de compilación,
+que se ve con el comando `$I` (o al conectar):
+
+| Lo que reporta | Qué es |
+|---|---|
+| `[VER:1.1f.20170302:` | **grbl-servo** (este): PWM a 61 Hz, rango 0,5–2,5 ms |
+| `[VER:1.1f.20170801:` | **GRBL 1.1f de serie** (oficial gnea): PWM a 1 kHz |
+
+Comprobado por Muse: el `.hex` de grbl-servo que distribuye
+GRBL-Plotter y el compilado desde el fuente reportan `20170302`;
+la versión oficial de serie es el tag `v1.1f.20170801` de gnea/grbl.
+
+Prueba rápida con multímetro (con `$30=255`): `M3 S255` y mide el
+pin D11 (header Z+ del escudo). Con el de serie marca **5 V fijos**;
+con el de servo marca **~0,8 V** (pulsos de 2,5 ms a 61 Hz).
+
+Si tu Arduino reporta `20170801`, tienes el de serie: el servo no se
+mueve bien con `M3 S…` y hay que flashear el `.hex` de este
+repositorio para usarlo como pluma.
+
 ## Qué lo hace distinto de GRBL de serie
 
 En `grbl/config.h:377` está activo:
