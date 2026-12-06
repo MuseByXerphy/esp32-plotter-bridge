@@ -48,6 +48,7 @@
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <ArduinoJson.h>
 
 static const char* VERSION_FW = "2.4";
 const char* MQTT_BROKER = "test.mosquitto.org";  // SOLO pruebas
@@ -72,11 +73,22 @@ static const bool USAR_HOMING = false;
 #define REINTENTO_GRBL_MS 30000UL
 #define GRACIA_RED_MS 15000UL
 #define BACKOFF_MQTT_MAX_MS 60000UL
+// Límite del cuerpo HTTP completo en POST /api/md2gcode (M2): 8192 B
+// bastan para los 15 parámetros + texto de 1024 B UTF-8 con escapes
+// JSON; por encima se responde 413 antes de procesarlo. (El WebServer
+// ya recibió el cuerpo en RAM al responder, pero el límite evita
+// parsear y guardar cuerpos desproporcionados.)
+#define MAX_CUERPO_MD2GCODE 8192
 
 WiFiClient espClient;
 PubSubClient mqtt(espClient);
 void abortarTrabajo(const char* motivo);
 void solicitarReinicio();
+
+// Declaración adelantada: Arduino genera los prototipos de las
+// funciones antes de la primera función, y validarMdJson() usa
+// MdParams en su firma; el struct se define más abajo.
+struct MdParams;
 
 // ---------- Cola (el callback solo encola; loop() saca y envia) ----------
 enum TipoMsg { M_START, M_LINE, M_END, M_ABORT, M_PREGUNTA, M_RESET, M_PAUSA, M_REANUDAR };
@@ -120,6 +132,18 @@ char wifiSsid[33] = "";
 char wifiPass[64] = "";
 char panelToken[33] = "";
 char apClave[20] = "";
+
+// ---------- Parametros md2gcode (panel /api/md2gcode, diseno §2.3) ----------
+// El panel solo guarda parametros; el render Markdown -> G-code corre en
+// la computadora (md2gcode_puente.py). mdJitterSeed -1 = null (aleatorio).
+char mdFont[16] = "sans";
+char mdOrient[16] = "portrait";
+char mdTexto[1025] = "";          // 1024 bytes UTF-8 + NUL
+float mdCapBody = 9.0, mdCapH1 = 9.0, mdCapH2 = 7.5, mdCapH3 = 6.0, mdCapList = 5.0;
+float mdLineGap = 0.2, mdMergeGap = 1.0;
+float mdMarginL = 0, mdMarginR = 0, mdMarginT = 0, mdMarginB = 0;
+bool mdJitter = false;
+long mdJitterSeed = -1;
 char lineaSerie[96];
 uint8_t lineaSerieLen = 0;
 bool reinicioPendiente = false;
@@ -169,23 +193,476 @@ static size_t escaparJson(char* dst, size_t n, const char* src) {
   }
   dst[o] = '\0'; return o;
 }
+// Decodifica 4 dígitos hex a valor (0-0xFFFF) o -1 si no son hex.
+static long hex4Json(const char* p) {
+  long v = 0;
+  for (int i = 0; i < 4; i++) {
+    char c = p[i]; v <<= 4;
+    if (c >= '0' && c <= '9') v |= c - '0';
+    else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+    else return -1;
+  }
+  return v;
+}
+// Escribe el code point Unicode cp como UTF-8 en dst (capacidad n);
+// devuelve los bytes escritos o 0 si no cabe o cp no es válido.
+static size_t utf8DeCodePoint(char* dst, size_t n, long cp) {
+  if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+  if (cp < 0x80) { if (n < 1) return 0; dst[0] = (char)cp; return 1; }
+  if (cp < 0x800) { if (n < 2) return 0; dst[0] = (char)(0xC0 | (cp >> 6)); dst[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+  if (cp < 0x10000) { if (n < 3) return 0; dst[0] = (char)(0xE0 | (cp >> 12)); dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); dst[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+  if (n < 4) return 0; dst[0] = (char)(0xF0 | (cp >> 18)); dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); dst[3] = (char)(0x80 | (cp & 0x3F)); return 4;
+}
+// Extrae el valor string JSON de "clave" desescapado de verdad
+// (\" \\ \/ \b \f \n \r \t y \uXXXX con pares sustitutos).
+// La versión v2.4 solo quitaba la barra: "\n" quedaba como 'n' y
+// "\u00e9" como "u00e9", corrompiendo el texto en silencio. Si el
+// escape es inválido o el valor no cabe en dst, devuelve false sin
+// truncar en silencio. (md2gcode ya no usa campo()/valorJson: usa
+// ArduinoJson, que desescapa solo; esto queda para /api/control y
+// /api/wifi, que siguen aceptando JSON con campo().)
 static bool valorJson(const char* cuerpo, const char* clave, char* dst, size_t n) {
   char pat[40]; snprintf(pat, sizeof pat, "\"%s\"", clave);
   const char* p = strstr(cuerpo ? cuerpo : "", pat); if (!p) return false;
   p = strchr(p + strlen(pat), ':'); if (!p) return false;
   p++; while (*p == ' ' || *p == '\t') p++; if (*p != '"') return false; p++;
   size_t o = 0;
-  while (*p && *p != '"' && o + 1 < n) { if (*p == '\\' && p[1]) p++; dst[o++] = *p++; }
+  while (*p && *p != '"') {
+    if (*p != '\\') { if (o + 1 >= n) return false; dst[o++] = *p++; continue; }
+    p++;  // barra
+    char e = *p; if (!e) return false;
+    if (e == 'u') {
+      if (!p[1] || !p[2] || !p[3] || !p[4]) return false;
+      long cp = hex4Json(p + 1); if (cp < 0) return false; p += 5;
+      if (cp >= 0xD800 && cp <= 0xDBFF) {  // sustituto alto: exige \uDC00-\uDFFF
+        if (p[0] != '\\' || p[1] != 'u' || !p[2] || !p[3] || !p[4] || !p[5]) return false;
+        long lo = hex4Json(p + 2); if (lo < 0xDC00 || lo > 0xDFFF) return false; p += 6;
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+      } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;  // sustituto bajo solo
+      size_t w = utf8DeCodePoint(dst + o, n - o - 1, cp); if (w == 0) return false; o += w;
+    } else {
+      char c;
+      if (e == '"') c = '"'; else if (e == '\\') c = '\\'; else if (e == '/') c = '/';
+      else if (e == 'b') c = '\b'; else if (e == 'f') c = '\f'; else if (e == 'n') c = '\n';
+      else if (e == 'r') c = '\r'; else if (e == 't') c = '\t'; else return false;
+      if (o + 1 >= n) return false; dst[o++] = c; p++;
+    }
+  }
+  if (*p != '"') return false;
   dst[o] = '\0'; return o > 0;
 }
 static bool campo(const char* nombre, char* dst, size_t n) {
   dst[0] = '\0';
   if (servidorWeb.hasArg(nombre)) { copiarSeguro(dst, n, servidorWeb.arg(nombre).c_str()); return dst[0] != '\0'; }
   if (servidorWeb.hasArg("plain")) {
-    const char* cuerpo = servidorWeb.arg("plain").c_str();
+    // El String temporal de arg() muere al final de la sentencia: hay
+    // que guardarlo en una variable para que c_str() siga siendo válido
+    // al usarlo en valorJson() (core ESP32 3.3.13: arg() devuelve
+    // String por valor, WebServer.h:257). Guardar el puntero del
+    // temporal directamente es un puntero colgante (Claude §6 hall. 6).
+    String cuerpoStr = servidorWeb.arg("plain");
+    const char* cuerpo = cuerpoStr.c_str();
     if (cuerpo && cuerpo[0] == '{') return valorJson(cuerpo, nombre, dst, n);
   }
   return false;
+}
+
+// ---------- md2gcode: JSON con ArduinoJson (A1) ----------
+// El parser artesanal (buscarClaveJson/valorJsonNum/jsonStrLen/
+// campoPresente/esCuerpoJson/campoNum/campoBool) se sustituyó por
+// ArduinoJson 7: el cuerpo se deserializa una vez, se comprueba que la
+// raíz sea un objeto, el tipo de cada propiedad y que el documento se
+// haya consumido íntegro y sin claves duplicadas (ArduinoJson no
+// rechaza duplicados por defecto: gana la última, así que se comprueba
+// explícito con jsonObjetoSinDuplicados()). La validación es todo o
+// nada sobre temporales (MdParams) y solo entonces se guarda.
+// El formulario (application/x-www-form-urlencoded) sigue existiendo
+// con campoNumForm()/campoBoolForm().
+
+// Valida UTF-8 estricto (N2/M1): secuencias bien formadas, sin
+// sobre-largas, sin sustitutos UTF-16 codificados como UTF-8 ni
+// code points > U+10FFFF. Además rechaza caracteres de control
+// < 0x20 salvo \n, \r y \t (\r se acepta: el motor trata CRLF como
+// salto de línea, y un texto pegado desde Windows llega con \r\n).
+// Con ArduinoJson el texto ya viene decodificado, así que strlen()
+// es la longitud real en bytes UTF-8 y jsonStrLen() (que contaba
+// \uXXXX como 1 byte) ya no hace falta.
+static bool textoUtf8Valido(const char* s) {
+  const unsigned char* p = (const unsigned char*)s;
+  while (*p) {
+    unsigned char c = *p;
+    if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') return false;
+    if (c < 0x80) { p++; continue; }
+    long cp; int extra;
+    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; if (cp < 2) return false; }  // C0/C1: sobre-larga
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; if (cp > 4) return false; }  // F5-F7
+    else return false;
+    for (int i = 0; i < extra; i++) {
+      unsigned char cc = *++p;
+      if ((cc & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (extra == 2 && cp < 0x800) return false;
+    if (extra == 3 && cp < 0x10000) return false;
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    p++;
+  }
+  return true;
+}
+static void saltarEspJson(const char** pp) { while (**pp == ' ' || **pp == '\t' || **pp == '\n' || **pp == '\r') (*pp)++; }
+// Salta un valor JSON cualquiera; nullptr si está malformado.
+// Profundidad máxima 10: el cuerpo md2gcode es plano (15 escalares),
+// así que un anidado mayor es inválido para este endpoint y sin el
+// tope un cuerpo "[[[[..." recursaría hasta agotar la pila.
+static const char* saltarValorJson(const char* p, int prof) {
+  if (prof > 10) return nullptr;
+  saltarEspJson(&p);
+  if (*p == '"') {
+    p++;
+    while (*p && *p != '"') { if (*p == '\\') { p++; if (!*p) return nullptr; } p++; }
+    if (*p != '"') return nullptr;
+    return p + 1;
+  }
+  if (*p == '{') {
+    p++; saltarEspJson(&p);
+    if (*p == '}') return p + 1;
+    while (true) {
+      saltarEspJson(&p);
+      if (*p != '"') return nullptr;
+      p = saltarValorJson(p, prof + 1); if (!p) return nullptr;
+      saltarEspJson(&p);
+      if (*p != ':') return nullptr;
+      p = saltarValorJson(p + 1, prof + 1); if (!p) return nullptr;
+      saltarEspJson(&p);
+      if (*p == ',') { p++; continue; }
+      if (*p == '}') return p + 1;
+      return nullptr;
+    }
+  }
+  if (*p == '[') {
+    p++; saltarEspJson(&p);
+    if (*p == ']') return p + 1;
+    while (true) {
+      p = saltarValorJson(p, prof + 1); if (!p) return nullptr;
+      saltarEspJson(&p);
+      if (*p == ',') { p++; continue; }
+      if (*p == ']') return p + 1;
+      return nullptr;
+    }
+  }
+  if (strncmp(p, "true", 4) == 0) return p + 4;
+  if (strncmp(p, "false", 5) == 0) return p + 5;
+  if (strncmp(p, "null", 4) == 0) return p + 4;
+  if (*p == '-' || (*p >= '0' && *p <= '9')) {
+    if (*p == '-') p++;
+    if (!(*p >= '0' && *p <= '9')) return nullptr;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p == '.') { p++; if (!(*p >= '0' && *p <= '9')) return nullptr; while (*p >= '0' && *p <= '9') p++; }
+    if (*p == 'e' || *p == 'E') { p++; if (*p == '+' || *p == '-') p++; if (!(*p >= '0' && *p <= '9')) return nullptr; while (*p >= '0' && *p <= '9') p++; }
+    return p;
+  }
+  return nullptr;
+}
+// Extrae una clave string JSON (con escapes decodificados a UTF-8) y
+// deja *pp tras la comilla de cierre. false si malformada o no cabe.
+static bool extraerClaveJson(const char** pp, char* dst, size_t n) {
+  const char* p = *pp;
+  if (*p != '"') return false;
+  p++;
+  size_t o = 0;
+  while (*p && *p != '"') {
+    if (*p != '\\') { if (o + 1 >= n) return false; dst[o++] = *p++; continue; }
+    p++;
+    char e = *p; if (!e) return false;
+    if (e == 'u') {
+      if (!p[1] || !p[2] || !p[3] || !p[4]) return false;
+      long cp = hex4Json(p + 1); if (cp < 0) return false; p += 5;
+      if (cp >= 0xD800 && cp <= 0xDBFF) {
+        if (p[0] != '\\' || p[1] != 'u' || !p[2] || !p[3] || !p[4] || !p[5]) return false;
+        long lo = hex4Json(p + 2); if (lo < 0xDC00 || lo > 0xDFFF) return false; p += 6;
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+      } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
+      size_t w = utf8DeCodePoint(dst + o, n - o - 1, cp); if (w == 0) return false; o += w;
+    } else {
+      char c;
+      if (e == '"') c = '"'; else if (e == '\\') c = '\\'; else if (e == '/') c = '/';
+      else if (e == 'b') c = '\b'; else if (e == 'f') c = '\f'; else if (e == 'n') c = '\n';
+      else if (e == 'r') c = '\r'; else if (e == 't') c = '\t'; else return false;
+      if (o + 1 >= n) return false; dst[o++] = c; p++;
+    }
+  }
+  if (*p != '"') return false;
+  dst[o] = '\0'; *pp = p + 1; return true;
+}
+// Comprueba que el cuerpo sea exactamente UN objeto JSON (nada tras la
+// llave de cierre salvo espacios) y sin claves duplicadas en el nivel
+// superior. Si hay duplicada, la escribe en claveDup (si cabe).
+static bool jsonObjetoSinDuplicados(const char* cuerpo, char* claveDup, size_t nDup) {
+  if (claveDup && nDup) claveDup[0] = '\0';
+  const char* p = cuerpo ? cuerpo : "";
+  saltarEspJson(&p);
+  if (*p != '{') return false;
+  p++;
+  char vistas[32][40]; size_t nVistas = 0;
+  saltarEspJson(&p);
+  if (*p == '}') { p++; saltarEspJson(&p); return *p == '\0'; }
+  while (true) {
+    saltarEspJson(&p);
+    char clave[40];
+    if (!extraerClaveJson(&p, clave, sizeof clave)) return false;
+    for (size_t i = 0; i < nVistas; i++) {
+      if (strcmp(vistas[i], clave) == 0) {
+        if (claveDup && nDup) copiarSeguro(claveDup, nDup, clave);
+        return false;
+      }
+    }
+    if (nVistas < 32) copiarSeguro(vistas[nVistas++], sizeof vistas[0], clave);
+    saltarEspJson(&p);
+    if (*p != ':') return false;
+    p = saltarValorJson(p + 1, 0); if (!p) return false;
+    saltarEspJson(&p);
+    if (*p == ',') { p++; continue; }
+    if (*p == '}') { p++; saltarEspJson(&p); return *p == '\0'; }
+    return false;
+  }
+}
+// Parámetros md2gcode validados en temporales (todo o nada).
+struct MdParams {
+  char font[16]; char orient[16]; char texto[1025];
+  float capBody, capH1, capH2, capH3, capList, lineGap, mergeGap;
+  float ml, mr, mt, mb; bool jitter; long seed;
+};
+static void mdParamsDesdeActuales(MdParams& p) {
+  copiarSeguro(p.font, sizeof p.font, mdFont);
+  copiarSeguro(p.orient, sizeof p.orient, mdOrient);
+  copiarSeguro(p.texto, sizeof p.texto, mdTexto);
+  p.capBody = mdCapBody; p.capH1 = mdCapH1; p.capH2 = mdCapH2; p.capH3 = mdCapH3; p.capList = mdCapList;
+  p.lineGap = mdLineGap; p.mergeGap = mdMergeGap;
+  p.ml = mdMarginL; p.mr = mdMarginR; p.mt = mdMarginT; p.mb = mdMarginB;
+  p.jitter = mdJitter; p.seed = mdJitterSeed;
+}
+static void mdParamsAplicar(const MdParams& p) {
+  copiarSeguro(mdFont, sizeof mdFont, p.font);
+  copiarSeguro(mdOrient, sizeof mdOrient, p.orient);
+  copiarSeguro(mdTexto, sizeof mdTexto, p.texto);
+  mdCapBody = p.capBody; mdCapH1 = p.capH1; mdCapH2 = p.capH2; mdCapH3 = p.capH3; mdCapList = p.capList;
+  mdLineGap = p.lineGap; mdMergeGap = p.mergeGap;
+  mdMarginL = p.ml; mdMarginR = p.mr; mdMarginT = p.mt; mdMarginB = p.mb;
+  mdJitter = p.jitter; mdJitterSeed = p.seed;
+}
+// true si el variant JSON es un número (entero o decimal). Los
+// booleanos, null, strings, arrays y objetos no lo son. (No se usa
+// is<int>/is<float>: el almacenamiento interno entero/flotante de
+// ArduinoJson no es el contrato; basta excluir los demás tipos.)
+static bool jsonEsNumero(JsonVariantConst v) {
+  return !v.is<bool>() && !v.isNull() && !v.is<const char*>() && !v.is<JsonArray>() && !v.is<JsonObject>();
+}
+// Valida el objeto JSON sobre los temporales. Devuelve el nombre del
+// campo que falla o nullptr si todo es válido. Campos ausentes = PATCH
+// parcial (se dejan como están). Claves desconocidas se ignoran, como
+// antes. Mismos rangos que el diseño §2.2, con isfinite para NaN/Inf.
+static const char* validarMdJson(JsonObjectConst obj, MdParams& t) {
+  if (obj.containsKey("texto")) {
+    JsonVariantConst v = obj["texto"];
+    if (!v.is<const char*>()) return "texto";
+    const char* s = v.as<const char*>();
+    if (strlen(s) > 1024 || !textoUtf8Valido(s)) return "texto";
+    copiarSeguro(t.texto, sizeof t.texto, s);
+  }
+  if (obj.containsKey("font")) {
+    JsonVariantConst v = obj["font"];
+    if (!v.is<const char*>()) return "font";
+    const char* s = v.as<const char*>();
+    if (!esFuenteMd(s)) return "font";
+    copiarSeguro(t.font, sizeof t.font, s);
+  }
+  if (obj.containsKey("orientation")) {
+    JsonVariantConst v = obj["orientation"];
+    if (!v.is<const char*>()) return "orientation";
+    const char* s = v.as<const char*>();
+    if (strcmp(s, "portrait") != 0 && strcmp(s, "landscape") != 0) return "orientation";
+    copiarSeguro(t.orient, sizeof t.orient, s);
+  }
+  struct RangoJson { const char* nombre; float* dst; float min; float max; };
+  RangoJson rangos[] = {
+    {"cap_body", &t.capBody, 3.0f, 15.0f}, {"cap_h1", &t.capH1, 3.0f, 15.0f},
+    {"cap_h2", &t.capH2, 3.0f, 15.0f}, {"cap_h3", &t.capH3, 3.0f, 15.0f},
+    {"cap_list", &t.capList, 3.0f, 15.0f}, {"line_gap", &t.lineGap, 0.0f, 1.0f},
+    {"margin_l", &t.ml, 0.0f, 30.0f}, {"margin_r", &t.mr, 0.0f, 30.0f},
+    {"margin_t", &t.mt, 0.0f, 30.0f}, {"margin_b", &t.mb, 0.0f, 30.0f},
+    {"merge_gap", &t.mergeGap, 0.0f, 5.0f},
+  };
+  for (size_t i = 0; i < sizeof rangos / sizeof rangos[0]; i++) {
+    if (!obj.containsKey(rangos[i].nombre)) continue;
+    JsonVariantConst v = obj[rangos[i].nombre];
+    if (!jsonEsNumero(v)) return rangos[i].nombre;
+    double d = v.as<double>();
+    if (!isfinite(d) || d < rangos[i].min || d > rangos[i].max) return rangos[i].nombre;
+    *rangos[i].dst = (float)d;
+  }
+  if (obj.containsKey("jitter")) {
+    JsonVariantConst v = obj["jitter"];
+    if (!v.is<bool>()) return "jitter";
+    t.jitter = v.as<bool>();
+  }
+  if (obj.containsKey("jitter_seed")) {
+    JsonVariantConst v = obj["jitter_seed"];
+    if (v.isNull()) t.seed = -1;
+    else {
+      if (!jsonEsNumero(v)) return "jitter_seed";
+      double d = v.as<double>();
+      if (!isfinite(d) || d < 0 || d > 2147483647.0 || d != (double)(long)d) return "jitter_seed";
+      t.seed = (long)d;
+    }
+  }
+  return nullptr;
+}
+// Lee un número de formulario (clave=9.0). false si no viene o no es número.
+static bool campoNumForm(const char* nombre, double* out) {
+  char buf[32];
+  if (!campo(nombre, buf, sizeof buf)) return false;
+  char* fin = nullptr;
+  double v = strtod(buf, &fin);
+  if (fin == buf || *fin != '\0') return false;
+  *out = v; return true;
+}
+// Lee un booleano de formulario ("true"/"false").
+static bool campoBoolForm(const char* nombre, bool* out) {
+  char buf[8];
+  if (!campo(nombre, buf, sizeof buf)) return false;
+  if (strcmp(buf, "true") == 0) { *out = true; return true; }
+  if (strcmp(buf, "false") == 0) { *out = false; return true; }
+  return false;
+}
+// Valida el POST de formulario sobre los temporales. Mismo contrato
+// que validarMdJson (mismos rangos, 400 con el campo que falla).
+static const char* validarMdForm(MdParams& t) {
+  if (servidorWeb.hasArg("texto")) {
+    String s = servidorWeb.arg("texto");
+    if (s.length() > 1024 || !textoUtf8Valido(s.c_str())) return "texto";
+    copiarSeguro(t.texto, sizeof t.texto, s.c_str());
+  }
+  if (servidorWeb.hasArg("font")) {
+    char f[16];
+    if (!campo("font", f, sizeof f) || !esFuenteMd(f)) return "font";
+    copiarSeguro(t.font, sizeof t.font, f);
+  }
+  if (servidorWeb.hasArg("orientation")) {
+    char o[16];
+    if (!campo("orientation", o, sizeof o) || (strcmp(o, "portrait") != 0 && strcmp(o, "landscape") != 0)) return "orientation";
+    copiarSeguro(t.orient, sizeof t.orient, o);
+  }
+  struct RangoForm { const char* nombre; float* dst; float min; float max; };
+  RangoForm rangos[] = {
+    {"cap_body", &t.capBody, 3.0f, 15.0f}, {"cap_h1", &t.capH1, 3.0f, 15.0f},
+    {"cap_h2", &t.capH2, 3.0f, 15.0f}, {"cap_h3", &t.capH3, 3.0f, 15.0f},
+    {"cap_list", &t.capList, 3.0f, 15.0f}, {"line_gap", &t.lineGap, 0.0f, 1.0f},
+    {"margin_l", &t.ml, 0.0f, 30.0f}, {"margin_r", &t.mr, 0.0f, 30.0f},
+    {"margin_t", &t.mt, 0.0f, 30.0f}, {"margin_b", &t.mb, 0.0f, 30.0f},
+    {"merge_gap", &t.mergeGap, 0.0f, 5.0f},
+  };
+  for (size_t i = 0; i < sizeof rangos / sizeof rangos[0]; i++) {
+    if (!servidorWeb.hasArg(rangos[i].nombre)) continue;
+    double v;
+    if (!campoNumForm(rangos[i].nombre, &v) || !isfinite(v) || v < rangos[i].min || v > rangos[i].max) return rangos[i].nombre;
+    *rangos[i].dst = (float)v;
+  }
+  if (servidorWeb.hasArg("jitter")) {
+    bool b;
+    if (!campoBoolForm("jitter", &b)) return "jitter";
+    t.jitter = b;
+  }
+  if (servidorWeb.hasArg("jitter_seed")) {
+    char s[16];
+    if (!campo("jitter_seed", s, sizeof s)) return "jitter_seed";
+    if (strcmp(s, "null") == 0) t.seed = -1;
+    else {
+      char* fin = nullptr;
+      long sv = strtol(s, &fin, 10);
+      if (fin == s || *fin != '\0' || sv < 0 || sv > 2147483647L) return "jitter_seed";
+      t.seed = sv;
+    }
+  }
+  return nullptr;
+}
+// Guarda los parámetros en NVS (M3/M10): comprueba el resultado de
+// cada put y relee para verificar antes de confirmar. Devuelve el
+// nombre del campo que falló o nullptr si todo quedó guardado.
+// OJO: Preferences::putString devuelve strlen(valor) (core ESP32
+// 3.3.13): para texto vacío devuelve 0 aun con éxito, así que ese
+// caso no se trata como fallo; la relectura es la que lo confirma.
+// Si un put falla a mitad, los anteriores ya quedaron confirmados en
+// NVS (cada put hace commit) y la RAM no se toca: el GET seguirá
+// mostrando los valores viejos hasta el siguiente POST válido.
+static const char* guardarMdParams(const MdParams& p) {
+  prefs.begin("plotter", false);
+  const char* fallo = nullptr;
+  if (prefs.putString("mdfont", p.font) == 0 && p.font[0] != '\0') fallo = "font";
+  else if (prefs.putString("mdorient", p.orient) == 0 && p.orient[0] != '\0') fallo = "orientation";
+  else if (prefs.putString("mdtexto", p.texto) == 0 && p.texto[0] != '\0') fallo = "texto";
+  else if (prefs.putFloat("mdcapb", p.capBody) == 0) fallo = "cap_body";
+  else if (prefs.putFloat("mdcap1", p.capH1) == 0) fallo = "cap_h1";
+  else if (prefs.putFloat("mdcap2", p.capH2) == 0) fallo = "cap_h2";
+  else if (prefs.putFloat("mdcap3", p.capH3) == 0) fallo = "cap_h3";
+  else if (prefs.putFloat("mdcapl", p.capList) == 0) fallo = "cap_list";
+  else if (prefs.putFloat("mdgap", p.lineGap) == 0) fallo = "line_gap";
+  else if (prefs.putFloat("mdmerge", p.mergeGap) == 0) fallo = "merge_gap";
+  else if (prefs.putFloat("mdml", p.ml) == 0) fallo = "margin_l";
+  else if (prefs.putFloat("mdmr", p.mr) == 0) fallo = "margin_r";
+  else if (prefs.putFloat("mdmt", p.mt) == 0) fallo = "margin_t";
+  else if (prefs.putFloat("mdmb", p.mb) == 0) fallo = "margin_b";
+  else if (prefs.putBool("mdjit", p.jitter) == 0) fallo = "jitter";
+  else if (prefs.putInt("mdseed", (int)p.seed) == 0) fallo = "jitter_seed";
+  prefs.end();
+  if (fallo) return fallo;
+  // Lectura de verificación: relee de NVS y compara valores
+  // representativos (font, texto completo, una altura, jitter y seed)
+  // antes de confirmar. Si algo no coincide, 500 con el campo.
+  prefs.begin("plotter", true);
+  char vFont[16], vTexto[1025];
+  prefs.getString("mdfont", vFont, sizeof vFont);
+  prefs.getString("mdtexto", vTexto, sizeof vTexto);
+  float vCap = prefs.getFloat("mdcapb", -1.0f);
+  bool vJit = prefs.getBool("mdjit", !p.jitter);
+  long vSeed = prefs.getInt("mdseed", -2);
+  prefs.end();
+  if (strcmp(vFont, p.font) != 0) return "font";
+  if (strcmp(vTexto, p.texto) != 0) return "texto";
+  if (vCap != p.capBody) return "cap_body";
+  if (vJit != p.jitter) return "jitter";
+  if (vSeed != p.seed) return "jitter_seed";
+  return nullptr;
+}
+static bool esFuenteMd(const char* f) {
+  static const char* F[] = {"sans", "sans-medium", "script", "script-bold", "serif", "serif-italic", "gothic", "classic", "classic-bold", "mi-letra"};
+  for (size_t i = 0; i < sizeof F / sizeof F[0]; i++) if (strcmp(f, F[i]) == 0) return true;
+  return false;
+}
+// FNV-1a de 32 bits, para texto_sha (diseno §2.5).
+static uint32_t fnv1a32(const char* s) {
+  uint32_t h = 2166136261u;
+  for (const unsigned char* p = (const unsigned char*)s; *p; p++) { h ^= *p; h *= 16777619u; }
+  return h;
+}
+// Longitud que ocuparia src escapado a JSON (sin escribirlo).
+static size_t longitudJsonEscapado(const char* src) {
+  size_t n = 0;
+  for (size_t i = 0; src[i]; i++) {
+    char c = src[i];
+    if (c == '"' || c == '\\') n += 2;
+    else if ((unsigned char)c < 0x20) n += 6;
+    else n += 1;
+  }
+  return n;
+}
+// Formatea un numero como en el diseno (9.0, no 9): %g + ".0" si hace falta.
+static void fmtNum(char* dst, size_t n, double v) {
+  int l = snprintf(dst, n, "%g", v);
+  if (l > 0 && strchr(dst, '.') == nullptr && strchr(dst, 'e') == nullptr && strchr(dst, 'E') == nullptr && (size_t)l + 2 < n) {
+    dst[l++] = '.'; dst[l++] = '0'; dst[l] = '\0';
+  }
 }
 void solicitarReinicio() {
   if (!reinicioPendiente) { reinicioPendiente = true; reinicioEn = millis() + 1200; }
@@ -200,12 +677,43 @@ CfgWifi cfgWifi = CFG_NINGUNO;
 unsigned long cfgDesde = 0;
 char cfgSsidTmp[33] = "";
 
+// Devuelve v si es finito y está en [mn, mx]; si no, el defecto.
+static float flotanteNvsSano(float v, float def, float mn, float mx) {
+  return (isfinite(v) && v >= mn && v <= mx) ? v : def;
+}
+
 void cargarWifiGuardado() {
   prefs.begin("plotter", false);
   prefs.getString("ssid", wifiSsid, sizeof wifiSsid);
   prefs.getString("pass", wifiPass, sizeof wifiPass);
   prefs.getString("ptok", panelToken, sizeof panelToken);
   prefs.getString("apclave", apClave, sizeof apClave);
+  // Parametros md2gcode (diseno §2.4): los defectos ya estan en los
+  // globales; getString no toca el buffer si la clave no existe.
+  prefs.getString("mdfont", mdFont, sizeof mdFont);
+  prefs.getString("mdorient", mdOrient, sizeof mdOrient);
+  prefs.getString("mdtexto", mdTexto, sizeof mdTexto);
+  // Si la NVS está corrupta, un float puede leerse como NaN/Inf o
+  // fuera de rango: se restaura el valor por defecto en vez de usarlo.
+  mdCapBody = flotanteNvsSano(prefs.getFloat("mdcapb", 9.0), 9.0, 3.0, 15.0);
+  mdCapH1 = flotanteNvsSano(prefs.getFloat("mdcap1", 9.0), 9.0, 3.0, 15.0);
+  mdCapH2 = flotanteNvsSano(prefs.getFloat("mdcap2", 7.5), 7.5, 3.0, 15.0);
+  mdCapH3 = flotanteNvsSano(prefs.getFloat("mdcap3", 6.0), 6.0, 3.0, 15.0);
+  mdCapList = flotanteNvsSano(prefs.getFloat("mdcapl", 5.0), 5.0, 3.0, 15.0);
+  mdLineGap = flotanteNvsSano(prefs.getFloat("mdgap", 0.2), 0.2, 0.0, 1.0);
+  mdMergeGap = flotanteNvsSano(prefs.getFloat("mdmerge", 1.0), 1.0, 0.0, 5.0);
+  mdMarginL = flotanteNvsSano(prefs.getFloat("mdml", 0.0), 0.0, 0.0, 30.0);
+  mdMarginR = flotanteNvsSano(prefs.getFloat("mdmr", 0.0), 0.0, 0.0, 30.0);
+  mdMarginT = flotanteNvsSano(prefs.getFloat("mdmt", 0.0), 0.0, 0.0, 30.0);
+  mdMarginB = flotanteNvsSano(prefs.getFloat("mdmb", 0.0), 0.0, 0.0, 30.0);
+  mdJitter = prefs.getBool("mdjit", false);
+  { long s = prefs.getInt("mdseed", -1); mdJitterSeed = (s == -1 || (s >= 0 && s <= 2147483647L)) ? s : -1; }
+  if (!esFuenteMd(mdFont)) copiarSeguro(mdFont, sizeof mdFont, "sans");
+  if (strcmp(mdOrient, "portrait") != 0 && strcmp(mdOrient, "landscape") != 0) copiarSeguro(mdOrient, sizeof mdOrient, "portrait");
+  // La NVS puede traer un texto guardado por un firmware anterior a la
+  // validación UTF-8 (v2.4 lo guardaba tal cual): si es inválido se
+  // descarta en RAM para no devolverlo roto en el GET.
+  if (!textoUtf8Valido(mdTexto)) mdTexto[0] = '\0';
   if (panelToken[0] == '\0') { generarHex(panelToken, 16); prefs.putString("ptok", panelToken); }
   if (apClave[0] == '\0') {
     char tmp[13]; generarHex(tmp, 6);
@@ -314,19 +822,46 @@ void sondearEscaneo() {
 // formulario o cookie panel_token=. En modo AP tambien vale la clave del
 // AP (quien entro a la red ya la conoce). La pagina principal en modo AP
 // es abierta; todo POST y /api/* exigen token.
+// Comparación en tiempo constante: recorre todos los bytes y acumula
+// diferencias sin salir antes, para no filtrar por timing cuántos
+// caracteres iniciales coinciden. La longitud distinta se rechaza
+// (la longitud del token no es secreta: son siempre 32 hex).
+static bool igualTiempoConstante(const char* a, const char* b) {
+  if (!a || !b) return false;
+  size_t na = strlen(a), nb = strlen(b);
+  if (na != nb) return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < na; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+  return diff == 0;
+}
+// Extrae el valor de la cookie panel_token= y lo compara en tiempo
+// constante. La versión v2.4 usaba strstr(cookie, token): cualquier
+// cookie que CONTUVIERA el token como subcadena pasaba.
+static bool cookiePanelTokenValida(const char* cookie) {
+  if (!cookie || !panelToken[0]) return false;
+  const char* p = strstr(cookie, "panel_token=");
+  if (!p) return false;
+  p += 12;
+  while (*p == ' ') p++;
+  char v[40]; size_t o = 0;
+  while (*p && *p != ';' && o + 1 < sizeof v) v[o++] = *p++;
+  while (o && v[o - 1] == ' ') v[--o] = '\0';
+  v[o] = '\0';
+  return v[0] != '\0' && igualTiempoConstante(v, panelToken);
+}
 bool autorizadoWeb() {
   char t[40];
   copiarSeguro(t, sizeof t, servidorWeb.header("X-Api-Token").c_str());
-  if (t[0] && panelToken[0] && strcmp(t, panelToken) == 0) return true;
-  if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && strcmp(t, panelToken) == 0) return true; }
-  if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && strcmp(t, panelToken) == 0) return true; }
+  if (t[0] && panelToken[0] && igualTiempoConstante(t, panelToken)) return true;
+  if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && igualTiempoConstante(t, panelToken)) return true; }
+  if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && igualTiempoConstante(t, panelToken)) return true; }
   copiarSeguro(t, sizeof t, servidorWeb.header("Cookie").c_str());
-  if (panelToken[0] && strstr(t, panelToken) != nullptr) return true;
+  if (cookiePanelTokenValida(t)) return true;
   if (modoAP && apClave[0]) {
     copiarSeguro(t, sizeof t, servidorWeb.header("X-Api-Token").c_str());
-    if (t[0] && strcmp(t, apClave) == 0) return true;
-    if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && strcmp(t, apClave) == 0) return true; }
-    if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && strcmp(t, apClave) == 0) return true; }
+    if (t[0] && igualTiempoConstante(t, apClave)) return true;
+    if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && igualTiempoConstante(t, apClave)) return true; }
+    if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && igualTiempoConstante(t, apClave)) return true; }
   }
   return false;
 }
@@ -437,7 +972,7 @@ void apiStatus() {
     "\"modo_ap\":%s,\"mqtt\":{\"conectado\":%s,\"broker\":\"%s:%d\"},\"grbl\":{\"listo\":%s,\"estado\":\"%s\"},"
     "\"trabajo\":{\"id\":\"%s\",\"activo\":%s,\"total\":%u,\"siguiente_seq\":%u,\"ultimo_ok\":%u,\"progreso_pct\":%d,\"en_cola\":%u,\"esperando_ok\":%s,\"esperando_idle\":%s,\"fin_recibido\":%s},"
     "\"sistema\":{\"uptime_ms\":%lu,\"heap_libre\":%u,\"heap_minimo\":%u},\"cola_descartada\":%lu,\"mensajes_largos_descartados\":%lu,\"ultimo_error\":\"%s\","
-    "\"panel\":\"%s\",\"endpoints\":[\"GET /api/status\",\"POST /api/control {accion: pausa|reanudar|reset}\",\"POST /api/wifi {ssid, pass}\"],"
+    "\"panel\":\"%s\",\"endpoints\":[\"GET /api/status\",\"POST /api/control {accion: pausa|reanudar|reset}\",\"POST /api/wifi {ssid, pass}\",\"GET/POST /api/md2gcode\"],"
     "\"api\":{\"auth\":\"cabecera X-Api-Token (en modo AP tambien vale la clave del AP)\",\"control\":\"POST /api/control con {\\\"accion\\\":\\\"pausa\\\"|\\\"reanudar\\\"|\\\"reset\\\"} o formulario\",\"wifi\":\"POST /api/wifi con {\\\"ssid\\\":\\\"...\\\",\\\"pass\\\":\\\"...\\\"} o formulario\"}}",
     VERSION_FW, ssidJ, WiFi.status() == WL_CONNECTED ? "true" : "false", ip, apip, (int)WiFi.RSSI(), WiFi.channel(),
     modoAP ? "true" : "false", mqtt.connected() ? "true" : "false", MQTT_BROKER, MQTT_PORT, grblListo ? "true" : "false", grblJ,
@@ -478,13 +1013,120 @@ void apiWifi() {
   servidorWeb.send(200, "application/json", paginaBuf);
   solicitarReinicio();
 }
+// ---------- md2gcode: GET/POST /api/md2gcode (diseno §2) ----------
+// Respuesta 200 de GET y de POST (refleja lo guardado). El texto solo se
+// incluye si cabe escapado en paginaBuf (diseno §2.5/§3.1); si no, el GET
+// sigue devolviendo texto_bytes y texto_sha.
+static void responderMd2gcode() {
+  char fontJ[24], orientJ[24];
+  escaparJson(fontJ, sizeof fontJ, mdFont);
+  escaparJson(orientJ, sizeof orientJ, mdOrient);
+  char bBody[16], bH1[16], bH2[16], bH3[16], bList[16], bGap[16];
+  char bMl[16], bMr[16], bMt[16], bMb[16], bMerge[16], seedBuf[16];
+  fmtNum(bBody, sizeof bBody, mdCapBody); fmtNum(bH1, sizeof bH1, mdCapH1);
+  fmtNum(bH2, sizeof bH2, mdCapH2); fmtNum(bH3, sizeof bH3, mdCapH3);
+  fmtNum(bList, sizeof bList, mdCapList); fmtNum(bGap, sizeof bGap, mdLineGap);
+  fmtNum(bMl, sizeof bMl, mdMarginL); fmtNum(bMr, sizeof bMr, mdMarginR);
+  fmtNum(bMt, sizeof bMt, mdMarginT); fmtNum(bMb, sizeof bMb, mdMarginB);
+  fmtNum(bMerge, sizeof bMerge, mdMergeGap);
+  if (mdJitterSeed < 0) copiarSeguro(seedBuf, sizeof seedBuf, "null");
+  else snprintf(seedBuf, sizeof seedBuf, "%ld", mdJitterSeed);
+  size_t o = (size_t)snprintf(paginaBuf, sizeof paginaBuf,
+    "{\"ok\":true,\"md2gcode\":{\"font\":\"%s\",\"orientation\":\"%s\","
+    "\"cap_body\":%s,\"cap_h1\":%s,\"cap_h2\":%s,\"cap_h3\":%s,\"cap_list\":%s,"
+    "\"line_gap\":%s,\"margin_l\":%s,\"margin_r\":%s,\"margin_t\":%s,\"margin_b\":%s,"
+    "\"merge_gap\":%s,\"jitter\":%s,\"jitter_seed\":%s,"
+    "\"texto_bytes\":%u,\"texto_sha\":\"%08x\"",
+    fontJ, orientJ, bBody, bH1, bH2, bH3, bList, bGap, bMl, bMr, bMt, bMb, bMerge,
+    mdJitter ? "true" : "false", seedBuf,
+    (unsigned)strlen(mdTexto), (unsigned)fnv1a32(mdTexto));
+  // ,"texto":"..." + cierre }} : 11 + escapado + 2 bytes mas.
+  if (o > 0 && o + 11 + longitudJsonEscapado(mdTexto) + 2 < sizeof paginaBuf) {
+    o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, ",\"texto\":\"");
+    for (size_t i = 0; mdTexto[i] && o + 1 < sizeof paginaBuf; i++) {
+      char c = mdTexto[i];
+      if (c == '"' || c == '\\') { if (o + 2 < sizeof paginaBuf) { paginaBuf[o++] = '\\'; paginaBuf[o++] = c; } }
+      else if ((unsigned char)c < 0x20) { o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, "\\u%04x", c); }
+      else paginaBuf[o++] = c;
+    }
+    o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, "\"");
+  }
+  o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, "}}");
+  paginaBuf[sizeof paginaBuf - 1] = '\0';
+  servidorWeb.sendHeader("Cache-Control", "no-store");
+  servidorWeb.send(200, "application/json", paginaBuf);
+}
+void apiMd2gcodeGet() {
+  cors();
+  if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\"}"); return; }
+  if (!origenOk()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
+  if (hayTrabajo()) { servidorWeb.send(409, "application/json", "{\"error\":\"hay un trabajo en curso\"}"); return; }
+  responderMd2gcode();
+}
+void apiMd2gcodePost() {
+  cors();
+  if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\"}"); return; }
+  if (!origenOk()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
+  if (hayTrabajo()) { servidorWeb.send(409, "application/json", "{\"error\":\"hay un trabajo en curso\"}"); return; }
+  // M2: límite del cuerpo HTTP completo (8192 B, ver MAX_CUERPO_MD2GCODE).
+  if (servidorWeb.hasHeader("Content-Length")) {
+    long cl = atol(servidorWeb.header("Content-Length").c_str());
+    if (cl > MAX_CUERPO_MD2GCODE) { servidorWeb.send(413, "application/json", "{\"error\":\"cuerpo demasiado grande: maximo 8192 bytes\"}"); return; }
+  }
+  // Todo o nada: validar en temporales y guardar solo si todo es válido.
+  MdParams tmp;
+  mdParamsDesdeActuales(tmp);
+  const char* fallo = nullptr;
+  char err[96];
+  bool esJson = false;
+  String cuerpoStr;
+  if (servidorWeb.hasArg("plain")) {
+    cuerpoStr = servidorWeb.arg("plain");
+    const char* p = cuerpoStr.c_str();
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '{') esJson = true;
+    else if (*p != '\0') { servidorWeb.send(400, "application/json", "{\"error\":\"cuerpo no valido: se esperaba json o formulario\"}"); return; }
+    // Cuerpo "plain" vacío: se trata como formulario sin campos (sin cambios).
+  }
+  if (esJson) {
+    const char* cuerpo = cuerpoStr.c_str();
+    if (cuerpoStr.length() > MAX_CUERPO_MD2GCODE) { servidorWeb.send(413, "application/json", "{\"error\":\"cuerpo demasiado grande: maximo 8192 bytes\"}"); return; }
+    char dup[40];
+    if (!jsonObjetoSinDuplicados(cuerpo, dup, sizeof dup)) {
+      if (dup[0]) snprintf(err, sizeof err, "{\"error\":\"clave duplicada: %s\"}", dup);
+      else copiarSeguro(err, sizeof err, "{\"error\":\"cuerpo json invalido\"}");
+      servidorWeb.send(400, "application/json", err); return;
+    }
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, cuerpo);
+    if (e) { servidorWeb.send(400, "application/json", "{\"error\":\"cuerpo json invalido\"}"); return; }
+    if (!doc.is<JsonObject>()) { servidorWeb.send(400, "application/json", "{\"error\":\"se esperaba un objeto json\"}"); return; }
+    JsonObject obj = doc.as<JsonObject>();
+    fallo = validarMdJson(obj, tmp);
+  } else {
+    fallo = validarMdForm(tmp);
+  }
+  if (fallo) {
+    snprintf(err, sizeof err, "{\"error\":\"parametro invalido: %s\"}", fallo);
+    servidorWeb.send(400, "application/json", err); return;
+  }
+  // Guardar en NVS (con comprobación de cada put + relectura) y solo
+  // entonces aplicar en RAM. Sin reinicio.
+  fallo = guardarMdParams(tmp);
+  if (fallo) {
+    snprintf(err, sizeof err, "{\"error\":\"no se pudo guardar en NVS: %s\"}", fallo);
+    servidorWeb.send(500, "application/json", err); return;
+  }
+  mdParamsAplicar(tmp);
+  responderMd2gcode();
+}
 void sondaPortal() {
   if (modoAP) { servidorWeb.sendHeader("Location", "http://192.168.4.1/", true); servidorWeb.send(302, "text/plain", ""); }
   else servidorWeb.send(204, "text/plain", "");
 }
 void configurarServidorWeb() {
-  const char* hdrs[] = {"Origin", "Referer", "X-Api-Token", "Cookie"};
-  servidorWeb.collectHeaders(hdrs, 4);
+  const char* hdrs[] = {"Origin", "Referer", "X-Api-Token", "Cookie", "Content-Length"};
+  servidorWeb.collectHeaders(hdrs, 5);
   servidorWeb.on("/", HTTP_GET, paginaInicio);
   servidorWeb.on("/wifi", HTTP_GET, paginaWifi);
   servidorWeb.on("/guardar", HTTP_POST, guardarWifi);
@@ -495,6 +1137,9 @@ void configurarServidorWeb() {
   servidorWeb.on("/api/control", HTTP_OPTIONS, responderOptions);
   servidorWeb.on("/api/wifi", HTTP_POST, apiWifi);
   servidorWeb.on("/api/wifi", HTTP_OPTIONS, responderOptions);
+  servidorWeb.on("/api/md2gcode", HTTP_GET, apiMd2gcodeGet);
+  servidorWeb.on("/api/md2gcode", HTTP_POST, apiMd2gcodePost);
+  servidorWeb.on("/api/md2gcode", HTTP_OPTIONS, responderOptions);
   servidorWeb.on("/generate_204", HTTP_GET, sondaPortal);
   servidorWeb.on("/hotspot-detect.html", HTTP_GET, sondaPortal);
   servidorWeb.on("/connecttest.txt", HTTP_GET, sondaPortal);

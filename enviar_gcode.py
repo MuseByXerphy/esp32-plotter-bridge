@@ -88,14 +88,32 @@ def validar(lineas):
     return out
 
 
+class _SinRedireccion(urllib.request.HTTPRedirectHandler):
+    """Rechaza cualquier redireccion HTTP (3xx): urllib reenvia las
+    cabeceras, incluida X-Api-Token, al destino de la redireccion,
+    que podria ser otro host. Ante un 3xx se lanza HTTPError con el
+    codigo y no se sigue la redireccion ni se reenvia el token."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            newurl, code,
+            f"el panel redirigio (HTTP {code}) a {newurl}; no se sigue "
+            "la redireccion para no reenviar el token X-Api-Token",
+            headers, fp)
+
+
 def revisar_api(url, token):
-    """GET /api/status antes de enviar. Devuelve el JSON o lanza error."""
+    """GET /api/status antes de enviar. Devuelve el JSON o lanza error.
+    No sigue redirecciones (ver _SinRedireccion)."""
     req = urllib.request.Request(
         url.rstrip("/") + "/api/status",
         headers={"X-Api-Token": token} if token else {},
     )
+    # Opener propio con el redirect handler que rechaza 3xx; el opener
+    # por defecto de urlopen los seguiria reenviando el token.
+    opener = urllib.request.build_opener(_SinRedireccion())
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with opener.open(req, timeout=10) as r:
             st = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"/api/status devolvio HTTP {e.code} (revisa el token del panel)")
