@@ -7,7 +7,7 @@ Servidor (internet) → MQTT → ESP32 → Serial2 (115200) → Arduino UNO con 
 Un puente para mandar G-code desde un servidor por internet hasta el Arduino
 del plotter, pasando por una ESP32. Revisado por Claude, DeepSeek y Gemini
 y corregido con las tres revisiones; verificado por Muse: el sketch compila
-limpio (1,013,085 bytes, 77% de flash; 59,304 bytes, 18% de RAM) y el
+limpio (1,036,489 bytes, 79% de flash; 60,408 bytes, 18% de RAM) y el
 remitente pasa las pruebas de validación. **Revisión de código; no probada
 en hardware real.**
 
@@ -42,6 +42,17 @@ en hardware real.**
 - **La cola valida longitudes ANTES de copiar.** Nada de `strncpy` que trunca
   en silencio una línea o un `job`. Cola llena y mensajes MQTT largos se
   reportan con `error:<seq>:cola-llena`, no se pierden en silencio.
+- **Endpoint `/api/md2gcode` para md2gcode.** El panel guarda los 15
+  parámetros de md2gcode (fuente, orientación, tamaños, márgenes, jitter,
+  texto ≤ 1024 B) en Preferences y los expone por `GET /api/md2gcode`; el
+  puente de la computadora (`md2gcode_puente.py`, en el repo de md2gcode)
+  los lee, renderiza y manda el G-code. Validación todo o nada, 400 con el
+  campo, 409 si hay trabajo en curso.
+- **Auth y JSON endurecidos.** La cookie del panel ya no acepta cualquier
+  texto que contenga el token (comparación en tiempo constante del
+  `panel_token=` extraído) y el parser JSON ya no corrompe los escapes
+  (`\n`, `\u00e9`). El endpoint `/api/md2gcode` usa ArduinoJson, con
+  tipos, duplicados y documento completo validados.
 - **`/api/status` completo para agentes**: versión, WiFi (SSID, IP, RSSI,
   canal), MQTT, GRBL (listo, estado Idle/Run/Hold/Alarm), trabajo (id, total,
   siguiente seq, último ok, progreso %, en cola, esperando ok/idle, fin
@@ -65,7 +76,8 @@ en hardware real.**
 Igual protocolo v2 que antes, con dos mejoras: comprueba `/api/status` antes
 de enviar (con el token del panel) y, si el puente se reinicia a mitad del
 trabajo (`ultimo-ok` vuelve a 0), **no reenvía desde 0**: aborta y sale con
-error, para no duplicar trazos ya dibujados.
+error, para no duplicar trazos ya dibujados. Tampoco sigue redirecciones
+HTTP: el token no se reenvía a otro destino.
 
 ```bash
 pip install paho-mqtt
@@ -75,8 +87,7 @@ python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
 ## Primer arranque
 
 1. Sube el sketch a la ESP32 (Arduino IDE o `arduino-cli` con el core esp32
-   3.3.13 y PubSubClient 2.8.0; también hay un `.bin` listo para `esptool`,
-   ver `esp32-plotter-v2.4-binario.zip`).
+   3.3.13, PubSubClient 2.8.0 y ArduinoJson 7.4.3).
 2. Abre el monitor serie a 115200 y **anota el token del panel y la clave del
    AP** que se imprimen al arrancar. Sin ellos no entras al panel.
 3. Si la ESP32 no tiene WiFi guardado, crea la red `Plotter-ESP32`: conéctate
