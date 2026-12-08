@@ -5,11 +5,13 @@ Servidor (internet) → MQTT → ESP32 → Serial2 (115200) → Arduino UNO con 
 ## Qué es
 
 Un puente para mandar G-code desde un servidor por internet hasta el Arduino
-del plotter, pasando por una ESP32. Revisado por Claude, DeepSeek y Gemini
-y corregido con las tres revisiones; verificado por Muse: el sketch compila
-limpio (1,036,489 bytes, 79% de flash; 60,408 bytes, 18% de RAM) y el
-remitente pasa las pruebas de validación. **Revisión de código; no probada
-en hardware real.**
+del plotter, pasando por una ESP32. Versión 2.6.5 (Claude; corrige D1 y D2
+de la revisión de Claude de la v2.6.4). Verificado por Muse: el sketch
+compila limpio con TLS=0 (1,043,469 bytes, 79% de flash; 60,600 bytes, 18%
+de RAM) y con TLS=1 (1,159,313 bytes, 88% de flash; 61,176 bytes, 18% de
+RAM), y la suite pasa 214/214. **APTO para pruebas reales supervisadas
+solo sin pluma; NO APTO para uso desatendido. No probada en hardware
+real.**
 
 ## Archivos
 
@@ -36,6 +38,14 @@ en hardware real.**
 - **Cambiar el WiFi con trabajo en curso está prohibido** (409): por serie,
   por panel y por API. Un microcorte de WiFi/MQTT ya no aborta de inmediato:
   15 s de gracia con feed hold (`!`) y reanudación (`~`).
+- **D1: con MQTT caído y WiFi activo, el trabajo ya aborta.** (v2.6.5) La
+  pausa de red y su marca ya no se borran en cada vuelta: la gracia de 15 s
+  acumula y al vencer aborta con motivo `sin-mqtt`; si el broker vuelve
+  antes de la gracia, reanuda; si vuelve tarde, aborta en vez de reanudar.
+- **D2: la alarma pendiente sobrevive al reinicio.** (v2.6.5) La marca se
+  guarda en NVS (`plotteralm`/`pend`); al arrancar, si hay alarma
+  pendiente no se envía `$X` ni se marca GRBL listo: solo el Reset del
+  operador (panel o control) la borra.
 - **Pausa/reanudar/reset se encolan y se procesan en orden**, también mientras
   se espera un `ok` (antes una pausa podía tardar 120 s en llegar durante un
   G4). Sin centinelas 0xFFFE/0xFFFF: hay tipos de mensaje propios.
@@ -45,9 +55,9 @@ en hardware real.**
 - **Endpoint `/api/md2gcode` para md2gcode.** El panel guarda los 15
   parámetros de md2gcode (fuente, orientación, tamaños, márgenes, jitter,
   texto ≤ 1024 B) en Preferences y los expone por `GET /api/md2gcode`; el
-  puente de la computadora (`md2gcode_puente.py`, en el repo de md2gcode)
-  los lee, renderiza y manda el G-code. Validación todo o nada, 400 con el
-  campo, 409 si hay trabajo en curso.
+  puente de la computadora los lee, renderiza y manda el G-code (ese
+  puente está en trabajo; ver el repo de md2gcode). Validación todo o
+  nada, 400 con el campo, 409 si hay trabajo en curso.
 - **Auth y JSON endurecidos.** La cookie del panel ya no acepta cualquier
   texto que contenga el token (comparación en tiempo constante del
   `panel_token=` extraído) y el parser JSON ya no corrompe los escapes
@@ -63,9 +73,9 @@ en hardware real.**
   el `ok` de M2/M30 ya no publica `fin` por sí solo.
 - **`limpiarGcode` respeta `;` dentro de paréntesis**; una línea que queda
   vacía tras limpiar se confirma sin enviarla a GRBL (antes abortaba).
-- **`esperarLineaSetup` tolera una ALARM en el saludo** (la desbloquea `$X`
-  después) y atiende el panel mientras espera, para que el portal no muera
-  durante el arranque.
+- **`esperarLineaSetup` guarda una ALARM en el saludo** (la marca queda
+  pendiente del operador y no se sigue hacia `$X`) y atiende el panel
+  mientras espera, para que el portal no muera durante el arranque.
 - **M_START idempotente** (reintento del mismo job) y valida `total > 0`;
   **M_ABORT valida el job**; `abortarTrabajo` resetea toda la secuencia.
 - **Reconexión MQTT con backoff** (5 s → 60 s) y `socketTimeout` de 3 s.
@@ -143,5 +153,13 @@ es de 1 kHz y un servo RC necesita ~50 Hz): con GRBL de serie no se mueve.
 - La clave WiFi se guarda en claro en Preferences (NVS sin cifrado).
 - Sin persistencia del trabajo entre reinicios: si la ESP32 se reinicia a
   mitad de un trabajo, hay que revisar la máquina y volver a empezar.
+- Si una alarma se dispara con la ESP32 apagada, GRBL la transmite una
+  sola vez y nadie la guarda: al arrancar se envía `$X` y se marca listo
+  con coordenadas sin referenciar (solo con causas transitorias: ALARM:3,
+  ALARM:2, final pulsado y soltado). Tras cualquier corte o reinicio,
+  revisar la máquina antes de pulsar Reset y no fiarse del `listo` tras
+  el arranque.
+- No publicar `reset` retenido en el tópico de control: desbloquearía la
+  alarma al reconectar; restringirlo con la ACL.
 - La ESP32 no puede correr Tailscale: para entrar al panel desde fuera de
   casa hace falta un enrutador de subred Tailscale en tu red.

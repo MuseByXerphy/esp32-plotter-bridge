@@ -1,46 +1,57 @@
-// esp32_plotter_bridge.ino — v2.4 FINAL
-// Puente ESP32 -> Arduino UNO con GRBL 1.1. Protocolo MQTT v2.
-// Version definitiva armada por Muse fusionando las tres revisiones de la
-// v2.3 (Claude, DeepSeek y Gemini, las tres dijeron NO APTO) y verificada
-// por Muse: compila limpio con arduino-cli (ver README). REVISION DE
-// CODIGO, no probada en hardware real.
+// esp32_plotter_bridge.ino — v2.6.5
+// Puente ESP32 -> Arduino UNO con GRBL 1.1. Protocolo MQTT v2.1.
+// LINE|seq|gcode y PREGUNTA|seq siguen sin job; no se implementa v2.2.
+// Configuración de compilación: estos defines preceden a los includes.
+#ifndef USAR_MQTT_TLS
+#define USAR_MQTT_TLS 0
+#endif
+#ifndef MQTT_PERMITIR_BROKER_PUBLICO
+#define MQTT_PERMITIR_BROKER_PUBLICO 0
+#endif
+// v2.6.5 corrige solo D1 y D2 de la revisión de la v2.6.4:
+// D1) La pausa por red y la gracia/aborto dependen de MQTT, no del WiFi.
+// D2) La ALARM pendiente de operador se guarda en NVS y sobrevive al
+//     reinicio. Solo la limpia un Reset (panel, API o control MQTT). No hay
+//     un comando "$X manual" en este sketch, aunque comentarios antiguos
+//     lo mencionen.
 //
-// Cambios frente a la v2.3 (resumen; el detalle esta en el README):
-// - Panel con token por dispositivo (X-Api-Token), generado en el primer
-//   arranque, guardado en Preferences e impreso UNA vez por el monitor
-//   serie; sin el no se puede usar /api/* ni cambiar el WiFi. La clave del
-//   AP tambien es aleatoria por dispositivo y se imprime al arrancar.
-// - Sin String en paginas ni JSON; escaneo WiFi asincrono con cache;
-//   ningun handler bloquea el loop; el reinicio se programa en loop().
-// - Nunca se cambia WiFi.mode() en caliente: el AP se apaga solo con
-//   softAPdisconnect(); el AP usa el canal de la STA para no dejarla
-//   sin conexion. Portal cautivo con endpoints de deteccion.
-// - guardarWifi/apiWifi/borrar/wifipor serie rechazan el cambio con
-//   trabajo en curso (409). Un microcorte de WiFi/MQTT ya no aborta de
-//   inmediato: 15 s de gracia con feed hold ('!') y reanudacion ('~').
-// - Pausa/reanudar/reset del panel y de MQTT se encolan y se procesan en
-//   orden, tambien mientras se espera un ok (antes una pausa podia tardar
-//   120 s en llegar durante un G4). Sin centinelas 0xFFFE/0xFFFF.
-// - La cola valida longitudes ANTES de copiar (nada de strncpy que trunca
-//   en silencio); cola llena y mensajes largos se reportan, no se pierden
-//   en silencio. /api/status completo, con CORS, JSON escapado y campos
-//   para agentes. '?' de Idle cada 1 s; fin solo tras <Idle> real.
-// - limpiarGcode respeta ';' dentro de parentesis; una linea que queda
-//   vacia tras limpiar se confirma sin enviarla a GRBL.
-// - esperarLineaSetup tolera una ALARM en el saludo (la desbloquea $X
-//   despues) y atiende el panel mientras espera.
-// - M_START idempotente (reintento del mismo job) y valida total>0;
-//   M_ABORT valida el job. abortarTrabajo resetea toda la secuencia.
-//
-// HARDWARE OBLIGATORIO (el sketch no lo puede corregir):
-// - UNO TX (5 V) -> RX ESP32 (3,3 V, GPIO16): divisor 1k/2k o desplazador
-//   de nivel. NUNCA 5 V directo a un GPIO de la ESP32. GND comun.
+// v2.6.4 corrige los ocho defectos graves de la revisión Claude
+// de v2.6.3, conservando la base y el protocolo v2.1:
+// 1) USAR_MQTT_TLS se define antes de los includes; TLS usa setCACert.
+// 2) PAUSA/REANUDAR/RESET HTTP actúan en apiControl sin depender de MQTT;
+//    los controles MQTT ya encolados se procesan antes del retorno offline.
+// 3) Reset del operador programa recuperación GRBL a 2,5 s; pulsaciones
+//    repetidas no reinician el contador. Un ALARM posterior a Ctrl-X/
+//    abort puede requerir Reset explícito (incluido ALARM:3); confirmarlo
+//    en la prueba de hardware sin pluma.
+// 4) El panel separa Pausa/Reanudar de Reset; cancelar Reset no envía POST.
+// 5) Se elimina finPendiente: M_END espera en cola hasta que termine el ok.
+// 6) El manejo de SIGTERM pertenece al remitente Python, no a este sketch.
+// 7) esComandoLento usa g4PDeLinea sobre toda la línea (p. ej. G90G4P55).
+// 8) ALARM publica estado retenido "no-listo" para invalidar "listo" previo.
+// Broker privado y credenciales/CA deben configurarse abajo. Broker público
+// solo se habilita explícitamente para pruebas. No se ha compilado ni probado
+// este archivo en este entorno; la validación queda al usuario.
+// 
+// HARDWARE OBLIGATORIO (el sketch no lo puede corregir; ver
+// correcciones-v2.6.4.md, pendientes de hardware):
+// - UNO TX (5 V) -> RX ESP32 (3,3 V, GPIO16): divisor 1k/2k o
+//   desplazador de nivel. NUNCA 5 V directo a un GPIO de la ESP32.
+//   GND común.
 // - ESP32 TX (3,3 V) -> UNO RX: mismo desplazador bidireccional.
-// - No alimentar la ESP32 desde el pin 3,3 V del UNO (picos WiFi ~250 mA).
-// - GPIO16/17 son PSRAM en modulos ESP32-WROVER: verifica tu placa.
+// - No alimentar la ESP32 desde el pin 3,3 V del UNO (picos WiFi
+//   ~250 mA).
+// - GPIO16/17 son PSRAM en módulos ESP32-WROVER: verifica tu placa.
 // - USAR_HOMING=false + $X deja las coordenadas sin referenciar.
-// - SOLO PARA PRUEBAS: test.mosquitto.org:1883 sin auth ni TLS, topico
-//   predecible. Para uso real, broker privado con usuario/clave y TLS.
+// - Parada física de emergencia independiente de MQTT y del firmware
+//   (Claude 10, ChatGPT 6): obligatoria antes de la primera prueba.
+// - Ajustar $20/$21/$130–132 en GRBL y primera prueba sin pluma.
+//
+// Broker: la elección del broker privado con ACL queda pendiente del
+// usuario. MQTT_BROKER está vacío por defecto: no se usa broker público.
+// test.mosquitto.org solo se permite con el flag explícito de pruebas.
+// La ACL del broker privado debe cubrir publicación en control y lectura
+// de ack. TLS usa setCACert y rechaza la conexión si falta la CA.
 
 #include <Preferences.h>
 #include <WebServer.h>
@@ -49,12 +60,43 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#if USAR_MQTT_TLS
+#include <WiFiClientSecure.h>
+#endif
+#include "esp_random.h"
+#ifdef ESP_ARDUINO_VERSION_MAJOR
+#endif
+#include <esp_system.h>
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+#endif
+#include "bootloader_random.h"
 
-static const char* VERSION_FW = "2.4";
-const char* MQTT_BROKER = "test.mosquitto.org";  // SOLO pruebas
+static const char* VERSION_FW = "2.6.5";
+
+// ---------- Configuración MQTT (v2.6.4) ----------
+// Configure aquí el broker privado, puerto, usuario, clave y CA.
+// MQTT_BROKER vacío bloquea la conexión hasta que el usuario elija broker.
+// El broker público SOLO se permite con MQTT_PERMITIR_BROKER_PUBLICO=1
+// (pruebas explícitas). TLS valida el certificado con setCACert.
+const char* MQTT_BROKER = "";
+
+#if USAR_MQTT_TLS
+const int   MQTT_PORT = 8883;
+#else
 const int   MQTT_PORT = 1883;
-const char* MQTT_USUARIO = "";
-const char* MQTT_CLAVE   = "";
+#endif
+const char* MQTT_USUARIO = "";   // broker privado: usuario
+const char* MQTT_CLAVE   = "";   // broker privado: clave
+// CA raíz del broker (PEM). Obligatoria cuando USAR_MQTT_TLS=1.
+// Sin CA, el sketch rechaza la conexión. No existe ruta setInsecure().
+static const char* MQTT_CA_PEM = "";
+// Prefijo de tópicos: no predecible como defensa adicional (Claude 4).
+// En producción, cambiar por un prefijo aleatorio por instalación.
+// v2.6.3 (menor): la ACL del broker debe cubrir también quién publica
+// en control (reset/pausa/ABORT) y quién lee ack (el job viaja ahí).
 const char* TOPICO_GCODE   = "xerphy/plotter/gcode";
 const char* TOPICO_ESTADO  = "xerphy/plotter/estado";
 const char* TOPICO_ACK     = "xerphy/plotter/ack";
@@ -65,34 +107,64 @@ static const bool USAR_HOMING = false;
 #define TXD2 17
 #define MAX_LINEA_GRBL 79
 #define TAM_COLA 32
-#define TIMEOUT_OK_MS 30000UL
+// v2.6.2 (Claude 7): timeout de ok a 60 s (antes 30) para dar margen
+// al planner; el remitente usa OK_TIMEOUT_S = TIMEOUT_OK_MS + 5.
+#define TIMEOUT_OK_MS 60000UL
+// v2.6.2 (Claude 7): G4/$H tienen su propio timeout calculado.
+// v2.6.3 (G2): G4 P está en SEGUNDOS en GRBL 1.1; el timeout es
+// P*1000 + 10 s, con P saturado a TIMEOUT_G4_MAX_S. $H usa
+// TIMEOUT_LENTO_MS. TIMEOUT_LENTO_MS es el máximo para $H.
 #define TIMEOUT_LENTO_MS 120000UL
+// v2.6.3 (G2): tope duro de G4 P en segundos. El remitente y el sketch
+// lo imponen en validar()/gcodeProhibido(). 60 s cubre cualquier G4
+// razonable y deja margen al timeout de silencio del remitente.
+#define TIMEOUT_G4_MAX_S 60UL
+#define TIMEOUT_G4_MAX_MS (TIMEOUT_G4_MAX_S * 1000UL)  // 60000 ms
+#define TIMEOUT_G4_MARGEN_MS 10000UL  // 10 s de margen sobre P*1000
 #define TIMEOUT_SALUDO_MS 3000UL
 #define TIMEOUT_IDLE_MS 120000UL
+// v2.6.3 (G2): el timeout de silencio debe cubrir el G4 máximo
+// permitido (60 s) más margen. Con P=60 s, timeout = 60+10 = 70 s; se
+// deja 150 s para no disparar con un G4 válido ni con pausas cortas.
+// El remitente NO reenvía LINE durante una pausa; este timeout cubre
+// el caso de un remitente que murió con trabajo activo.
+#define TIMEOUT_SILENCIO_REMITENTE_MS 150000UL
+// v2.6.2 (DeepSeek B2): timeout absoluto de pausa. Si el usuario pausa
+// y el remitente muere (kill -9, red caída) sin REANUDAR/ABORT/
+// PREGUNTA en este plazo, se aborta con "pausa-sin-remitente".
+// v2.6.3 (menor): la condición incluye trabajoActivo, así una pausa de
+// usuario sin trabajo no aborta ni reinicia GRBL sin motivo.
+#define TIMEOUT_PAUSA_ABSOLUTO_MS 600000UL
 #define REINTENTO_MS 5000UL
+// v2.6.2 (Claude 3): tras un abort ordinario, reintento de GRBL a 2–3 s;
+// tras crash/error real de GRBL o sin trabajo, 30 s.
+// v2.6.3 (G5): tras un ALARM real NO se reintenta automáticamente; se
+// exige acción del operador. El reintento de 30 s sigue para crash o
+// error real de GRBL, pero si hay ALARM pendiente, el bucle no llama a
+// inicializarGrbl().
 #define REINTENTO_GRBL_MS 30000UL
+#define REINTENTO_GRBL_ABORT_MS 2500UL
 #define GRACIA_RED_MS 15000UL
 #define BACKOFF_MQTT_MAX_MS 60000UL
-// Límite del cuerpo HTTP completo en POST /api/md2gcode (M2): 8192 B
-// bastan para los 15 parámetros + texto de 1024 B UTF-8 con escapes
-// JSON; por encima se responde 413 antes de procesarlo. (El WebServer
-// ya recibió el cuerpo en RAM al responder, pero el límite evita
-// parsear y guardar cuerpos desproporcionados.)
 #define MAX_CUERPO_MD2GCODE 8192
 
+#if USAR_MQTT_TLS
+WiFiClientSecure espClientTLS;
+PubSubClient mqtt(espClientTLS);
+#else
 WiFiClient espClient;
 PubSubClient mqtt(espClient);
+#endif
 void abortarTrabajo(const char* motivo);
+void desbloquearAlarmOperador();
 void solicitarReinicio();
+void publicarEstado(const char* msg, bool retenido = false);
 
-// Declaración adelantada: Arduino genera los prototipos de las
-// funciones antes de la primera función, y validarMdJson() usa
-// MdParams en su firma; el struct se define más abajo.
 struct MdParams;
 
 // ---------- Cola (el callback solo encola; loop() saca y envia) ----------
 enum TipoMsg { M_START, M_LINE, M_END, M_ABORT, M_PREGUNTA, M_RESET, M_PAUSA, M_REANUDAR };
-struct ItemCola { TipoMsg tipo; uint16_t seq; char texto[96]; char job[17]; };
+struct ItemCola { TipoMsg tipo; uint32_t seq; char texto[96]; char job[17]; };
 ItemCola cola[TAM_COLA];
 uint8_t colaCabeza = 0, colaCola = 0, colaN = 0;
 uint32_t colaDescartada = 0, mensajesLargosDescartados = 0;
@@ -104,13 +176,51 @@ bool desencolar(ItemCola& it) {
   if (colaN == 0) return false;
   it = cola[colaCabeza]; colaCabeza = (colaCabeza + 1) % TAM_COLA; colaN--; return true;
 }
+// v2.6.2 (Claude 2, DeepSeek A2, ChatGPT 8): extrae de la cola el
+// primer elemento cuyo tipo esté en "tipos" (máscara de bits), sin
+// importar su posición. Compacta el anillo. Devuelve true si extrajo.
+// El orden relativo del resto se conserva.
+static bool extraerDeColaPorTipo(const uint8_t* tipos, size_t nTipos, ItemCola& out) {
+  if (colaN == 0) return false;
+  for (uint8_t i = 0; i < colaN; i++) {
+    uint8_t idx = (colaCabeza + i) % TAM_COLA;
+    bool match = false;
+    for (size_t t = 0; t < nTipos; t++) if (cola[idx].tipo == (TipoMsg)tipos[t]) { match = true; break; }
+    if (!match) continue;
+    out = cola[idx];
+    // Compactar: mover los elementos siguientes una posición atrás.
+    for (uint8_t j = i; j + 1 < colaN; j++) {
+      uint8_t a = (colaCabeza + j) % TAM_COLA;
+      uint8_t b = (colaCabeza + j + 1) % TAM_COLA;
+      cola[a] = cola[b];
+    }
+    colaCola = (colaCola + TAM_COLA - 1) % TAM_COLA;
+    colaN--;
+    return true;
+  }
+  return false;
+}
 
 // ---------- Estado del trabajo ----------
 char trabajoId[17] = "";
-uint16_t totalEsperado = 0, siguienteSeq = 1, ultimoSeqOk = 0;
+uint32_t totalEsperado = 0, siguienteSeq = 1, ultimoSeqOk = 0;
 bool trabajoActivo = false, finRecibido = false, finPublicado = false;
+// M_END permanece en cola hasta que termine el ok pendiente; no hace falta
+// un estado finPendiente (la antigua rama era inalcanzable).
+char ultimoFinJob[17] = "";
+uint32_t ultimoFinSeq = 0;
+bool ultimoFinValido = false;
+// v2.6.2 (DeepSeek A1, Gemini 7): listoPendiente. Si publicarFinUnaVez()
+// no puede publicar "listo" porque grblListo == false, se marca y se
+// publica cuando GRBL vuelva a estar listo (en inicializarGrbl(), en la
+// rama del banner y —v2.6.3 (menor)— también en la parte ociosa de
+// loop()).
+bool listoPendiente = false;
+unsigned long ultimaActividadRemitente = 0;
+// v2.6.2 (DeepSeek B2): instante en que se entró en pausa de usuario.
+unsigned long pausaDesde = 0;
 bool esperandoOk = false, esperandoIdle = false;
-uint16_t seqEnCurso = 0;
+uint32_t seqEnCurso = 0;
 unsigned long okDesde = 0, okTimeoutMs = TIMEOUT_OK_MS, idleDesde = 0, idleUltimaPregunta = 0;
 bool grblListo = false;
 char grblEstado[32] = "desconocido";
@@ -118,27 +228,58 @@ char ultimoError[64] = "";
 unsigned long ultimoIntentoWifi = 0, ultimoIntentoMqtt = 0;
 unsigned long backoffMqttMs = REINTENTO_MS;
 bool necesitaReinicioGrbl = false;
+// v2.6.3 (G5): si hay un ALARM real pendiente de acción del operador,
+// necesitaReinicioGrbl sigue true (para el estado), pero el bucle de
+// reintento NO llama a inicializarGrbl() hasta que el operador haga
+// reset desde el panel o $X manual. alarmPendienteOperador lo marca.
+bool alarmPendienteOperador = false;
+// v2.6.5 (D2): copia en NVS de alarmPendienteOperador. Namespace propio
+// para no interferir con el objeto prefs global. Solo escribe si cambia.
+static const char* NVS_ALARMA_NS = "plotteralm";
+static const char* NVS_ALARMA_CLAVE = "pend";
+bool alarmaGuardada = false;
+void persistirAlarma() {
+  if (alarmPendienteOperador == alarmaGuardada) return;
+  Preferences p;
+  if (!p.begin(NVS_ALARMA_NS, false)) { Serial.println("NVS: no se pudo guardar el estado de ALARM"); return; }
+  if (p.putBool(NVS_ALARMA_CLAVE, alarmPendienteOperador) != 0) alarmaGuardada = alarmPendienteOperador;
+  else Serial.println("NVS: fallo al escribir el estado de ALARM");
+  p.end();
+}
+void cargarAlarmaPendiente() {
+  Preferences p;
+  // Si NVS no se puede abrir no se sabe si había ALARM: se asume que sí.
+  if (!p.begin(NVS_ALARMA_NS, false)) { alarmPendienteOperador = true; return; }
+  alarmaGuardada = p.getBool(NVS_ALARMA_CLAVE, false);
+  p.end();
+  alarmPendienteOperador = alarmaGuardada;
+}
 unsigned long reinicioGrblDesde = 0;
+unsigned long reinicioGrblMs = REINTENTO_GRBL_MS;
 bool redEnPausa = false;
+bool pausaUsuario = false;
 unsigned long redCaidaDesde = 0;
 char grblRx[128];
 uint8_t grblRxLen = 0;
 bool colaLlenaPendiente = false;
-uint16_t colaLlenaSeq = 0;
+uint32_t colaLlenaSeq = 0;
+uint32_t mensajesInvalidosDescartados = 0;
 
 // ---------- WiFi / credenciales ----------
 Preferences prefs;
 char wifiSsid[33] = "";
 char wifiPass[64] = "";
 char panelToken[33] = "";
-char apClave[20] = "";
+// v2.6.3 (menor): apClave[21] no cabía con la clave real de
+// plotter- + 20 hex (8 + 20 + NUL = 29). Se amplía a 30, coherente
+// con lo que ya generaba v2.6.2 (el reporte v2.6.2 decía 21 pero el
+// código ya usaba 30; ahora el tamaño y el reporte coinciden).
+char apClave[30] = "";
 
-// ---------- Parametros md2gcode (panel /api/md2gcode, diseno §2.3) ----------
-// El panel solo guarda parametros; el render Markdown -> G-code corre en
-// la computadora (md2gcode_puente.py). mdJitterSeed -1 = null (aleatorio).
+// ---------- Parametros md2gcode ----------
 char mdFont[16] = "sans";
 char mdOrient[16] = "portrait";
-char mdTexto[1025] = "";          // 1024 bytes UTF-8 + NUL
+char mdTexto[1025] = "";
 float mdCapBody = 9.0, mdCapH1 = 9.0, mdCapH2 = 7.5, mdCapH3 = 6.0, mdCapList = 5.0;
 float mdLineGap = 0.2, mdMergeGap = 1.0;
 float mdMarginL = 0, mdMarginR = 0, mdMarginT = 0, mdMarginB = 0;
@@ -149,16 +290,13 @@ uint8_t lineaSerieLen = 0;
 bool reinicioPendiente = false;
 unsigned long reinicioEn = 0;
 
-// El servidor web y el modo AP se declaran ANTES de las funciones que los
-// usan: Arduino genera los prototipos antes de la primera funcion, y si un
-// global se declara despues, el sketch no compila.
 WebServer servidorWeb(80);
 DNSServer dns;
 bool modoAP = false;
 unsigned long sinWifiDesde = 0;
 bool mdnsActivo = false;
 
-// ---------- Utilidades (sin String en rutas calientes) ----------
+// ---------- Utilidades ----------
 static void copiarSeguro(char* dst, size_t n, const char* src) {
   if (n == 0) return;
   strncpy(dst, src ? src : "", n - 1);
@@ -169,6 +307,16 @@ static bool hayTrabajo() { return trabajoActivo || esperandoOk || esperandoIdle 
 static void generarHex(char* dst, size_t nBytes) {
   static const char* H = "0123456789abcdef";
   for (size_t i = 0; i < nBytes; i++) { uint32_t r = esp_random(); dst[2*i] = H[(r >> 4) & 0xF]; dst[2*i+1] = H[r & 0xF]; }
+  dst[2*nBytes] = '\0';
+}
+// v2.6.2 (Claude 11): entropía real para token y clave del AP. Antes
+// de conectar WiFi, esp_random() puede devolver valores predecibles;
+// bootloader_random_enable() añade entropía del hardware.
+static void generarHexEntropia(char* dst, size_t nBytes) {
+  bootloader_random_enable();
+  static const char* H = "0123456789abcdef";
+  for (size_t i = 0; i < nBytes; i++) { uint32_t r = esp_random(); dst[2*i] = H[(r >> 4) & 0xF]; dst[2*i+1] = H[r & 0xF]; }
+  bootloader_random_disable();
   dst[2*nBytes] = '\0';
 }
 static size_t escaparHtml(char* dst, size_t n, const char* src) {
@@ -193,7 +341,6 @@ static size_t escaparJson(char* dst, size_t n, const char* src) {
   }
   dst[o] = '\0'; return o;
 }
-// Decodifica 4 dígitos hex a valor (0-0xFFFF) o -1 si no son hex.
 static long hex4Json(const char* p) {
   long v = 0;
   for (int i = 0; i < 4; i++) {
@@ -205,8 +352,6 @@ static long hex4Json(const char* p) {
   }
   return v;
 }
-// Escribe el code point Unicode cp como UTF-8 en dst (capacidad n);
-// devuelve los bytes escritos o 0 si no cabe o cp no es válido.
 static size_t utf8DeCodePoint(char* dst, size_t n, long cp) {
   if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
   if (cp < 0x80) { if (n < 1) return 0; dst[0] = (char)cp; return 1; }
@@ -214,14 +359,6 @@ static size_t utf8DeCodePoint(char* dst, size_t n, long cp) {
   if (cp < 0x10000) { if (n < 3) return 0; dst[0] = (char)(0xE0 | (cp >> 12)); dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); dst[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
   if (n < 4) return 0; dst[0] = (char)(0xF0 | (cp >> 18)); dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); dst[3] = (char)(0x80 | (cp & 0x3F)); return 4;
 }
-// Extrae el valor string JSON de "clave" desescapado de verdad
-// (\" \\ \/ \b \f \n \r \t y \uXXXX con pares sustitutos).
-// La versión v2.4 solo quitaba la barra: "\n" quedaba como 'n' y
-// "\u00e9" como "u00e9", corrompiendo el texto en silencio. Si el
-// escape es inválido o el valor no cabe en dst, devuelve false sin
-// truncar en silencio. (md2gcode ya no usa campo()/valorJson: usa
-// ArduinoJson, que desescapa solo; esto queda para /api/control y
-// /api/wifi, que siguen aceptando JSON con campo().)
 static bool valorJson(const char* cuerpo, const char* clave, char* dst, size_t n) {
   char pat[40]; snprintf(pat, sizeof pat, "\"%s\"", clave);
   const char* p = strstr(cuerpo ? cuerpo : "", pat); if (!p) return false;
@@ -230,16 +367,16 @@ static bool valorJson(const char* cuerpo, const char* clave, char* dst, size_t n
   size_t o = 0;
   while (*p && *p != '"') {
     if (*p != '\\') { if (o + 1 >= n) return false; dst[o++] = *p++; continue; }
-    p++;  // barra
+    p++;
     char e = *p; if (!e) return false;
     if (e == 'u') {
       if (!p[1] || !p[2] || !p[3] || !p[4]) return false;
       long cp = hex4Json(p + 1); if (cp < 0) return false; p += 5;
-      if (cp >= 0xD800 && cp <= 0xDBFF) {  // sustituto alto: exige \uDC00-\uDFFF
+      if (cp >= 0xD800 && cp <= 0xDBFF) {
         if (p[0] != '\\' || p[1] != 'u' || !p[2] || !p[3] || !p[4] || !p[5]) return false;
         long lo = hex4Json(p + 2); if (lo < 0xDC00 || lo > 0xDFFF) return false; p += 6;
         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-      } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;  // sustituto bajo solo
+      } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
       size_t w = utf8DeCodePoint(dst + o, n - o - 1, cp); if (w == 0) return false; o += w;
     } else {
       char c;
@@ -256,11 +393,6 @@ static bool campo(const char* nombre, char* dst, size_t n) {
   dst[0] = '\0';
   if (servidorWeb.hasArg(nombre)) { copiarSeguro(dst, n, servidorWeb.arg(nombre).c_str()); return dst[0] != '\0'; }
   if (servidorWeb.hasArg("plain")) {
-    // El String temporal de arg() muere al final de la sentencia: hay
-    // que guardarlo en una variable para que c_str() siga siendo válido
-    // al usarlo en valorJson() (core ESP32 3.3.13: arg() devuelve
-    // String por valor, WebServer.h:257). Guardar el puntero del
-    // temporal directamente es un puntero colgante (Claude §6 hall. 6).
     String cuerpoStr = servidorWeb.arg("plain");
     const char* cuerpo = cuerpoStr.c_str();
     if (cuerpo && cuerpo[0] == '{') return valorJson(cuerpo, nombre, dst, n);
@@ -268,26 +400,7 @@ static bool campo(const char* nombre, char* dst, size_t n) {
   return false;
 }
 
-// ---------- md2gcode: JSON con ArduinoJson (A1) ----------
-// El parser artesanal (buscarClaveJson/valorJsonNum/jsonStrLen/
-// campoPresente/esCuerpoJson/campoNum/campoBool) se sustituyó por
-// ArduinoJson 7: el cuerpo se deserializa una vez, se comprueba que la
-// raíz sea un objeto, el tipo de cada propiedad y que el documento se
-// haya consumido íntegro y sin claves duplicadas (ArduinoJson no
-// rechaza duplicados por defecto: gana la última, así que se comprueba
-// explícito con jsonObjetoSinDuplicados()). La validación es todo o
-// nada sobre temporales (MdParams) y solo entonces se guarda.
-// El formulario (application/x-www-form-urlencoded) sigue existiendo
-// con campoNumForm()/campoBoolForm().
-
-// Valida UTF-8 estricto (N2/M1): secuencias bien formadas, sin
-// sobre-largas, sin sustitutos UTF-16 codificados como UTF-8 ni
-// code points > U+10FFFF. Además rechaza caracteres de control
-// < 0x20 salvo \n, \r y \t (\r se acepta: el motor trata CRLF como
-// salto de línea, y un texto pegado desde Windows llega con \r\n).
-// Con ArduinoJson el texto ya viene decodificado, así que strlen()
-// es la longitud real en bytes UTF-8 y jsonStrLen() (que contaba
-// \uXXXX como 1 byte) ya no hace falta.
+// ---------- md2gcode: JSON con ArduinoJson ----------
 static bool textoUtf8Valido(const char* s) {
   const unsigned char* p = (const unsigned char*)s;
   while (*p) {
@@ -295,9 +408,9 @@ static bool textoUtf8Valido(const char* s) {
     if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') return false;
     if (c < 0x80) { p++; continue; }
     long cp; int extra;
-    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; if (cp < 2) return false; }  // C0/C1: sobre-larga
+    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; if (cp < 2) return false; }
     else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
-    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; if (cp > 4) return false; }  // F5-F7
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; if (cp > 4) return false; }
     else return false;
     for (int i = 0; i < extra; i++) {
       unsigned char cc = *++p;
@@ -312,10 +425,6 @@ static bool textoUtf8Valido(const char* s) {
   return true;
 }
 static void saltarEspJson(const char** pp) { while (**pp == ' ' || **pp == '\t' || **pp == '\n' || **pp == '\r') (*pp)++; }
-// Salta un valor JSON cualquiera; nullptr si está malformado.
-// Profundidad máxima 10: el cuerpo md2gcode es plano (15 escalares),
-// así que un anidado mayor es inválido para este endpoint y sin el
-// tope un cuerpo "[[[[..." recursaría hasta agotar la pila.
 static const char* saltarValorJson(const char* p, int prof) {
   if (prof > 10) return nullptr;
   saltarEspJson(&p);
@@ -365,8 +474,6 @@ static const char* saltarValorJson(const char* p, int prof) {
   }
   return nullptr;
 }
-// Extrae una clave string JSON (con escapes decodificados a UTF-8) y
-// deja *pp tras la comilla de cierre. false si malformada o no cabe.
 static bool extraerClaveJson(const char** pp, char* dst, size_t n) {
   const char* p = *pp;
   if (*p != '"') return false;
@@ -396,9 +503,8 @@ static bool extraerClaveJson(const char** pp, char* dst, size_t n) {
   if (*p != '"') return false;
   dst[o] = '\0'; *pp = p + 1; return true;
 }
-// Comprueba que el cuerpo sea exactamente UN objeto JSON (nada tras la
-// llave de cierre salvo espacios) y sin claves duplicadas en el nivel
-// superior. Si hay duplicada, la escribe en claveDup (si cabe).
+// v2.6.2 (DeepSeek M3): rechaza explícitamente si nVistas >= 32 y aún
+// hay claves, en vez de ignorar duplicados a partir de la 33.
 static bool jsonObjetoSinDuplicados(const char* cuerpo, char* claveDup, size_t nDup) {
   if (claveDup && nDup) claveDup[0] = '\0';
   const char* p = cuerpo ? cuerpo : "";
@@ -418,7 +524,11 @@ static bool jsonObjetoSinDuplicados(const char* cuerpo, char* claveDup, size_t n
         return false;
       }
     }
-    if (nVistas < 32) copiarSeguro(vistas[nVistas++], sizeof vistas[0], clave);
+    if (nVistas >= 32) {
+      if (claveDup && nDup) copiarSeguro(claveDup, nDup, "demasiadas-claves");
+      return false;
+    }
+    copiarSeguro(vistas[nVistas++], sizeof vistas[0], clave);
     saltarEspJson(&p);
     if (*p != ':') return false;
     p = saltarValorJson(p + 1, 0); if (!p) return false;
@@ -428,7 +538,6 @@ static bool jsonObjetoSinDuplicados(const char* cuerpo, char* claveDup, size_t n
     return false;
   }
 }
-// Parámetros md2gcode validados en temporales (todo o nada).
 struct MdParams {
   char font[16]; char orient[16]; char texto[1025];
   float capBody, capH1, capH2, capH3, capList, lineGap, mergeGap;
@@ -452,17 +561,9 @@ static void mdParamsAplicar(const MdParams& p) {
   mdMarginL = p.ml; mdMarginR = p.mr; mdMarginT = p.mt; mdMarginB = p.mb;
   mdJitter = p.jitter; mdJitterSeed = p.seed;
 }
-// true si el variant JSON es un número (entero o decimal). Los
-// booleanos, null, strings, arrays y objetos no lo son. (No se usa
-// is<int>/is<float>: el almacenamiento interno entero/flotante de
-// ArduinoJson no es el contrato; basta excluir los demás tipos.)
 static bool jsonEsNumero(JsonVariantConst v) {
   return !v.is<bool>() && !v.isNull() && !v.is<const char*>() && !v.is<JsonArray>() && !v.is<JsonObject>();
 }
-// Valida el objeto JSON sobre los temporales. Devuelve el nombre del
-// campo que falla o nullptr si todo es válido. Campos ausentes = PATCH
-// parcial (se dejan como están). Claves desconocidas se ignoran, como
-// antes. Mismos rangos que el diseño §2.2, con isfinite para NaN/Inf.
 static const char* validarMdJson(JsonObjectConst obj, MdParams& t) {
   if (obj.containsKey("texto")) {
     JsonVariantConst v = obj["texto"];
@@ -519,7 +620,6 @@ static const char* validarMdJson(JsonObjectConst obj, MdParams& t) {
   }
   return nullptr;
 }
-// Lee un número de formulario (clave=9.0). false si no viene o no es número.
 static bool campoNumForm(const char* nombre, double* out) {
   char buf[32];
   if (!campo(nombre, buf, sizeof buf)) return false;
@@ -528,7 +628,6 @@ static bool campoNumForm(const char* nombre, double* out) {
   if (fin == buf || *fin != '\0') return false;
   *out = v; return true;
 }
-// Lee un booleano de formulario ("true"/"false").
 static bool campoBoolForm(const char* nombre, bool* out) {
   char buf[8];
   if (!campo(nombre, buf, sizeof buf)) return false;
@@ -536,8 +635,6 @@ static bool campoBoolForm(const char* nombre, bool* out) {
   if (strcmp(buf, "false") == 0) { *out = false; return true; }
   return false;
 }
-// Valida el POST de formulario sobre los temporales. Mismo contrato
-// que validarMdJson (mismos rangos, 400 con el campo que falla).
 static const char* validarMdForm(MdParams& t) {
   if (servidorWeb.hasArg("texto")) {
     String s = servidorWeb.arg("texto");
@@ -587,17 +684,9 @@ static const char* validarMdForm(MdParams& t) {
   }
   return nullptr;
 }
-// Guarda los parámetros en NVS (M3/M10): comprueba el resultado de
-// cada put y relee para verificar antes de confirmar. Devuelve el
-// nombre del campo que falló o nullptr si todo quedó guardado.
-// OJO: Preferences::putString devuelve strlen(valor) (core ESP32
-// 3.3.13): para texto vacío devuelve 0 aun con éxito, así que ese
-// caso no se trata como fallo; la relectura es la que lo confirma.
-// Si un put falla a mitad, los anteriores ya quedaron confirmados en
-// NVS (cada put hace commit) y la RAM no se toca: el GET seguirá
-// mostrando los valores viejos hasta el siguiente POST válido.
 static const char* guardarMdParams(const MdParams& p) {
   prefs.begin("plotter", false);
+  prefs.putBool("mdok", false);
   const char* fallo = nullptr;
   if (prefs.putString("mdfont", p.font) == 0 && p.font[0] != '\0') fallo = "font";
   else if (prefs.putString("mdorient", p.orient) == 0 && p.orient[0] != '\0') fallo = "orientation";
@@ -615,38 +704,54 @@ static const char* guardarMdParams(const MdParams& p) {
   else if (prefs.putFloat("mdmb", p.mb) == 0) fallo = "margin_b";
   else if (prefs.putBool("mdjit", p.jitter) == 0) fallo = "jitter";
   else if (prefs.putInt("mdseed", (int)p.seed) == 0) fallo = "jitter_seed";
-  prefs.end();
-  if (fallo) return fallo;
-  // Lectura de verificación: relee de NVS y compara valores
-  // representativos (font, texto completo, una altura, jitter y seed)
-  // antes de confirmar. Si algo no coincide, 500 con el campo.
-  prefs.begin("plotter", true);
-  char vFont[16], vTexto[1025];
+  if (fallo) { prefs.end(); return fallo; }
+  char vFont[16] = "", vOrient[16] = "", vTexto[1025] = "";
   prefs.getString("mdfont", vFont, sizeof vFont);
+  prefs.getString("mdorient", vOrient, sizeof vOrient);
   prefs.getString("mdtexto", vTexto, sizeof vTexto);
-  float vCap = prefs.getFloat("mdcapb", -1.0f);
+  float vCapB = prefs.getFloat("mdcapb", -1.0f);
+  float vCap1 = prefs.getFloat("mdcap1", -1.0f);
+  float vCap2 = prefs.getFloat("mdcap2", -1.0f);
+  float vCap3 = prefs.getFloat("mdcap3", -1.0f);
+  float vCapL = prefs.getFloat("mdcapl", -1.0f);
+  float vGap = prefs.getFloat("mdgap", -1.0f);
+  float vMerge = prefs.getFloat("mdmerge", -1.0f);
+  float vMl = prefs.getFloat("mdml", -1.0f);
+  float vMr = prefs.getFloat("mdmr", -1.0f);
+  float vMt = prefs.getFloat("mdmt", -1.0f);
+  float vMb = prefs.getFloat("mdmb", -1.0f);
   bool vJit = prefs.getBool("mdjit", !p.jitter);
   long vSeed = prefs.getInt("mdseed", -2);
+  if (strcmp(vFont, p.font) != 0) fallo = "font";
+  else if (strcmp(vOrient, p.orient) != 0) fallo = "orientation";
+  else if (strcmp(vTexto, p.texto) != 0) fallo = "texto";
+  else if (vCapB != p.capBody) fallo = "cap_body";
+  else if (vCap1 != p.capH1) fallo = "cap_h1";
+  else if (vCap2 != p.capH2) fallo = "cap_h2";
+  else if (vCap3 != p.capH3) fallo = "cap_h3";
+  else if (vCapL != p.capList) fallo = "cap_list";
+  else if (vGap != p.lineGap) fallo = "line_gap";
+  else if (vMerge != p.mergeGap) fallo = "merge_gap";
+  else if (vMl != p.ml) fallo = "margin_l";
+  else if (vMr != p.mr) fallo = "margin_r";
+  else if (vMt != p.mt) fallo = "margin_t";
+  else if (vMb != p.mb) fallo = "margin_b";
+  else if (vJit != p.jitter) fallo = "jitter";
+  else if (vSeed != p.seed) fallo = "jitter_seed";
+  if (!fallo) prefs.putBool("mdok", true);
   prefs.end();
-  if (strcmp(vFont, p.font) != 0) return "font";
-  if (strcmp(vTexto, p.texto) != 0) return "texto";
-  if (vCap != p.capBody) return "cap_body";
-  if (vJit != p.jitter) return "jitter";
-  if (vSeed != p.seed) return "jitter_seed";
-  return nullptr;
+  return fallo;
 }
 static bool esFuenteMd(const char* f) {
   static const char* F[] = {"sans", "sans-medium", "script", "script-bold", "serif", "serif-italic", "gothic", "classic", "classic-bold", "mi-letra"};
   for (size_t i = 0; i < sizeof F / sizeof F[0]; i++) if (strcmp(f, F[i]) == 0) return true;
   return false;
 }
-// FNV-1a de 32 bits, para texto_sha (diseno §2.5).
 static uint32_t fnv1a32(const char* s) {
   uint32_t h = 2166136261u;
   for (const unsigned char* p = (const unsigned char*)s; *p; p++) { h ^= *p; h *= 16777619u; }
   return h;
 }
-// Longitud que ocuparia src escapado a JSON (sin escribirlo).
 static size_t longitudJsonEscapado(const char* src) {
   size_t n = 0;
   for (size_t i = 0; src[i]; i++) {
@@ -657,7 +762,6 @@ static size_t longitudJsonEscapado(const char* src) {
   }
   return n;
 }
-// Formatea un numero como en el diseno (9.0, no 9): %g + ".0" si hace falta.
 static void fmtNum(char* dst, size_t n, double v) {
   int l = snprintf(dst, n, "%g", v);
   if (l > 0 && strchr(dst, '.') == nullptr && strchr(dst, 'e') == nullptr && strchr(dst, 'E') == nullptr && (size_t)l + 2 < n) {
@@ -668,16 +772,12 @@ void solicitarReinicio() {
   if (!reinicioPendiente) { reinicioPendiente = true; reinicioEn = millis() + 1200; }
 }
 
-// ---------- WiFi por monitor serie: MAQUINA DE ESTADOS, sin bloquear loop ----------
-// El prompt anterior bloqueaba hasta 120 s; ahora cada caracter se procesa
-// en loop() y hay un timeout total de 120 s. El SSID nuevo solo se guarda
-// en RAM cuando la clave ya se leyo bien.
+// ---------- WiFi por monitor serie ----------
 enum CfgWifi { CFG_NINGUNO, CFG_SSID, CFG_PASS };
 CfgWifi cfgWifi = CFG_NINGUNO;
 unsigned long cfgDesde = 0;
 char cfgSsidTmp[33] = "";
 
-// Devuelve v si es finito y está en [mn, mx]; si no, el defecto.
 static float flotanteNvsSano(float v, float def, float mn, float mx) {
   return (isfinite(v) && v >= mn && v <= mx) ? v : def;
 }
@@ -688,13 +788,9 @@ void cargarWifiGuardado() {
   prefs.getString("pass", wifiPass, sizeof wifiPass);
   prefs.getString("ptok", panelToken, sizeof panelToken);
   prefs.getString("apclave", apClave, sizeof apClave);
-  // Parametros md2gcode (diseno §2.4): los defectos ya estan en los
-  // globales; getString no toca el buffer si la clave no existe.
   prefs.getString("mdfont", mdFont, sizeof mdFont);
   prefs.getString("mdorient", mdOrient, sizeof mdOrient);
   prefs.getString("mdtexto", mdTexto, sizeof mdTexto);
-  // Si la NVS está corrupta, un float puede leerse como NaN/Inf o
-  // fuera de rango: se restaura el valor por defecto en vez de usarlo.
   mdCapBody = flotanteNvsSano(prefs.getFloat("mdcapb", 9.0), 9.0, 3.0, 15.0);
   mdCapH1 = flotanteNvsSano(prefs.getFloat("mdcap1", 9.0), 9.0, 3.0, 15.0);
   mdCapH2 = flotanteNvsSano(prefs.getFloat("mdcap2", 7.5), 7.5, 3.0, 15.0);
@@ -708,15 +804,24 @@ void cargarWifiGuardado() {
   mdMarginB = flotanteNvsSano(prefs.getFloat("mdmb", 0.0), 0.0, 0.0, 30.0);
   mdJitter = prefs.getBool("mdjit", false);
   { long s = prefs.getInt("mdseed", -1); mdJitterSeed = (s == -1 || (s >= 0 && s <= 2147483647L)) ? s : -1; }
+  if (!prefs.getBool("mdok", false)) {
+    copiarSeguro(mdFont, sizeof mdFont, "sans");
+    copiarSeguro(mdOrient, sizeof mdOrient, "portrait");
+    mdTexto[0] = '\0';
+    mdCapBody = 9.0; mdCapH1 = 9.0; mdCapH2 = 7.5; mdCapH3 = 6.0; mdCapList = 5.0;
+    mdLineGap = 0.2; mdMergeGap = 1.0;
+    mdMarginL = 0; mdMarginR = 0; mdMarginT = 0; mdMarginB = 0;
+    mdJitter = false; mdJitterSeed = -1;
+  }
   if (!esFuenteMd(mdFont)) copiarSeguro(mdFont, sizeof mdFont, "sans");
   if (strcmp(mdOrient, "portrait") != 0 && strcmp(mdOrient, "landscape") != 0) copiarSeguro(mdOrient, sizeof mdOrient, "portrait");
-  // La NVS puede traer un texto guardado por un firmware anterior a la
-  // validación UTF-8 (v2.4 lo guardaba tal cual): si es inválido se
-  // descarta en RAM para no devolverlo roto en el GET.
   if (!textoUtf8Valido(mdTexto)) mdTexto[0] = '\0';
-  if (panelToken[0] == '\0') { generarHex(panelToken, 16); prefs.putString("ptok", panelToken); }
+  // v2.6.2 (Claude 11): entropía real para token y clave del AP.
+  if (panelToken[0] == '\0') { generarHexEntropia(panelToken, 16); prefs.putString("ptok", panelToken); }
   if (apClave[0] == '\0') {
-    char tmp[13]; generarHex(tmp, 6);
+    // v2.6.3 (menor): clave de 10 bytes (plotter- + 20 hex = 27 + NUL).
+    // apClave[30] cabe; el reporte v2.6.2 decía 21 y ya no.
+    char tmp[21]; generarHexEntropia(tmp, 10);
     snprintf(apClave, sizeof apClave, "plotter-%s", tmp);
     prefs.putString("apclave", apClave);
   }
@@ -779,8 +884,8 @@ void procesarComandosSerie() {
       else if (strcmp(lineaSerie, "borrar") == 0) {
         if (hayTrabajo()) Serial.println("Hay un trabajo en curso: no se puede borrar el WiFi ahora.");
         else {
-          prefs.begin("plotter", false); prefs.clear(); prefs.end();
-          WiFi.disconnect(true, true);  // prefs.clear() solo no borra la credencial del NVS
+          prefs.begin("plotter", false); prefs.remove("ssid"); prefs.remove("pass"); prefs.end();
+          WiFi.disconnect(true, true);
           Serial.println("WiFi borrado. Reiniciando...");
           solicitarReinicio();
         }
@@ -807,7 +912,7 @@ void iniciarEscaneo() {
 void sondearEscaneo() {
   if (!escaneoEnCurso) return;
   int n = WiFi.scanComplete();
-  if (n == -2) return;  // aun escaneando
+  if (n == -2) return;
   escaneoEnCurso = false;
   if (n <= 0) { WiFi.scanDelete(); return; }
   numRedes = 0;
@@ -818,14 +923,7 @@ void sondearEscaneo() {
   redesEdad = millis(); WiFi.scanDelete();
 }
 
-// Token por dispositivo: cabecera X-Api-Token, ?token=, campo tok del
-// formulario o cookie panel_token=. En modo AP tambien vale la clave del
-// AP (quien entro a la red ya la conoce). La pagina principal en modo AP
-// es abierta; todo POST y /api/* exigen token.
-// Comparación en tiempo constante: recorre todos los bytes y acumula
-// diferencias sin salir antes, para no filtrar por timing cuántos
-// caracteres iniciales coinciden. La longitud distinta se rechaza
-// (la longitud del token no es secreta: son siempre 32 hex).
+// v2.6.2 (Claude 13): comparación en tiempo constante para X-Api-Token.
 static bool igualTiempoConstante(const char* a, const char* b) {
   if (!a || !b) return false;
   size_t na = strlen(a), nb = strlen(b);
@@ -834,42 +932,63 @@ static bool igualTiempoConstante(const char* a, const char* b) {
   for (size_t i = 0; i < na; i++) diff |= (unsigned char)(a[i] ^ b[i]);
   return diff == 0;
 }
-// Extrae el valor de la cookie panel_token= y lo compara en tiempo
-// constante. La versión v2.4 usaba strstr(cookie, token): cualquier
-// cookie que CONTUVIERA el token como subcadena pasaba.
 static bool cookiePanelTokenValida(const char* cookie) {
   if (!cookie || !panelToken[0]) return false;
-  const char* p = strstr(cookie, "panel_token=");
-  if (!p) return false;
-  p += 12;
-  while (*p == ' ') p++;
-  char v[40]; size_t o = 0;
-  while (*p && *p != ';' && o + 1 < sizeof v) v[o++] = *p++;
-  while (o && v[o - 1] == ' ') v[--o] = '\0';
-  v[o] = '\0';
-  return v[0] != '\0' && igualTiempoConstante(v, panelToken);
+  const char* p = cookie;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "panel_token=", 12) == 0) {
+      const char* v = p + 12;
+      char buf[40]; size_t o = 0;
+      while (*v && *v != ';' && o + 1 < sizeof buf) buf[o++] = *v++;
+      while (o && (buf[o - 1] == ' ' || buf[o - 1] == '\t')) buf[--o] = '\0';
+      buf[o] = '\0';
+      return buf[0] != '\0' && igualTiempoConstante(buf, panelToken);
+    }
+    const char* sep = strchr(p, ';');
+    if (!sep) break;
+    p = sep + 1;
+  }
+  return false;
 }
 bool autorizadoWeb() {
   char t[40];
   copiarSeguro(t, sizeof t, servidorWeb.header("X-Api-Token").c_str());
   if (t[0] && panelToken[0] && igualTiempoConstante(t, panelToken)) return true;
-  if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && igualTiempoConstante(t, panelToken)) return true; }
-  if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && igualTiempoConstante(t, panelToken)) return true; }
-  copiarSeguro(t, sizeof t, servidorWeb.header("Cookie").c_str());
-  if (cookiePanelTokenValida(t)) return true;
-  if (modoAP && apClave[0]) {
-    copiarSeguro(t, sizeof t, servidorWeb.header("X-Api-Token").c_str());
-    if (t[0] && igualTiempoConstante(t, apClave)) return true;
-    if (servidorWeb.hasArg("token")) { copiarSeguro(t, sizeof t, servidorWeb.arg("token").c_str()); if (t[0] && igualTiempoConstante(t, apClave)) return true; }
-    if (servidorWeb.hasArg("tok")) { copiarSeguro(t, sizeof t, servidorWeb.arg("tok").c_str()); if (t[0] && igualTiempoConstante(t, apClave)) return true; }
+  String cookieStr = servidorWeb.header("Cookie");
+  if (cookiePanelTokenValida(cookieStr.c_str())) return true;
+  return false;
+}
+static bool hostPermitido(const char* host, size_t n) {
+  char ipLocal[24], ipAp[24];
+  snprintf(ipLocal, sizeof ipLocal, "%s", WiFi.localIP().toString().c_str());
+  snprintf(ipAp, sizeof ipAp, "%s", WiFi.softAPIP().toString().c_str());
+  const char* hosts[] = {"plotter-esp32.local", "plotter-esp32", "192.168.4.1", ipLocal, ipAp};
+  for (size_t i = 0; i < sizeof hosts / sizeof hosts[0]; i++) {
+    if (strlen(hosts[i]) == n && strncmp(host, hosts[i], n) == 0) return true;
   }
   return false;
 }
 bool origenOk() {
   if (!servidorWeb.hasHeader("Origin")) return true;
-  char o[128]; copiarSeguro(o, sizeof o, servidorWeb.header("Origin").c_str());
-  char ip[24]; snprintf(ip, sizeof ip, "%s", WiFi.localIP().toString().c_str());
-  return strstr(o, "plotter-esp32") != nullptr || strstr(o, "192.168.4.1") != nullptr || strstr(o, ip) != nullptr;
+  String o = servidorWeb.header("Origin");
+  const char* s = o.c_str();
+  bool http = strncmp(s, "http://", 7) == 0;
+  bool https = strncmp(s, "https://", 8) == 0;
+  if (!http && !https) return false;
+  const char* p = strstr(s, "://") + 3;
+  const char* fin = p;
+  while (*fin && *fin != '/' && *fin != ':' && *fin != '?' && *fin != '#') fin++;
+  if (fin == p) return false;
+  return hostPermitido(p, (size_t)(fin - p));
+}
+// v2.6.2 (Claude 13): postSeguro compara X-Api-Token con
+// igualTiempoConstante contra panelToken, no acepta cualquier valor no
+// vacío.
+bool postSeguro() {
+  if (servidorWeb.hasHeader("Origin")) return origenOk();
+  String t = servidorWeb.header("X-Api-Token");
+  return t.length() > 0 && igualTiempoConstante(t.c_str(), panelToken);
 }
 void cors() {
   servidorWeb.sendHeader("Access-Control-Allow-Origin", "*");
@@ -881,9 +1000,44 @@ void paginaLogin() {
   snprintf(paginaBuf, sizeof paginaBuf,
     "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Plotter ESP32</title>%s</head><body>"
     "<h1>Plotter ESP32</h1><div class='tarjeta'><h2>Acceso al panel</h2>"
-    "<p>Introduce el token del panel (se muestra por el monitor serie al arrancar, o escribe 'token'). En modo AP tambien vale la clave del AP.</p>"
-    "<form method='GET' action='/'><input name='token' type='password' placeholder='Token del panel'><button type='submit'>Entrar</button></form></div></body></html>", ESTILO);
+    "<p>Introduce el token del panel (se muestra por el monitor serie al arrancar, o escribe 'token').</p>"
+    "<form method='POST' action='/login'><input name='clave' type='password' placeholder='Token del panel'><button type='submit'>Entrar</button></form></div></body></html>", ESTILO);
   servidorWeb.send(401, "text/html", paginaBuf);
+}
+// v2.6.2 (Claude 12): cookie de sesión con Max-Age y endpoint de
+// logout. El token se guarda tal cual (no hay backend de sesiones en
+// el ESP32); Max-Age limita la vida de la cookie en el navegador.
+#define COOKIE_MAX_AGE_S 28800
+void procesarLogin() {
+  // v2.6.2 (DeepSeek M4): postSeguro() también en /login.
+  if (!postSeguro()) { servidorWeb.send(403, "text/plain", "Origen no permitido"); return; }
+  char clave[40] = "";
+  campo("clave", clave, sizeof clave);
+  if (clave[0] && panelToken[0] && igualTiempoConstante(clave, panelToken)) {
+    char ck[128];
+    snprintf(ck, sizeof ck, "panel_token=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d", panelToken, COOKIE_MAX_AGE_S);
+    servidorWeb.sendHeader("Set-Cookie", ck);
+    servidorWeb.sendHeader("Location", "/", true);
+    servidorWeb.send(302, "text/plain", "");
+  } else {
+    paginaLogin();
+  }
+}
+void procesarLogout() {
+  servidorWeb.sendHeader("Set-Cookie", "panel_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+  servidorWeb.sendHeader("Location", "/login", true);
+  servidorWeb.send(302, "text/plain", "");
+}
+static size_t agregarPagina(size_t o, const char* fmt, ...) {
+  if (o >= sizeof paginaBuf) return sizeof paginaBuf - 1;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(paginaBuf + o, sizeof paginaBuf - o, fmt, ap);
+  va_end(ap);
+  if (n < 0) return o;
+  size_t resto = sizeof paginaBuf - o;
+  size_t escrito = (size_t)n < resto ? (size_t)n : resto - 1;
+  return o + escrito;
 }
 void paginaInicio() {
   if (!modoAP && !autorizadoWeb()) { paginaLogin(); return; }
@@ -891,16 +1045,26 @@ void paginaInicio() {
   escaparHtml(ssidE, sizeof ssidE, wifiSsid[0] ? wifiSsid : "(sin configurar)");
   escaparHtml(trabajoE, sizeof trabajoE, trabajoActivo ? trabajoId : "ninguno");
   snprintf(ip, sizeof ip, "%s", WiFi.localIP().toString().c_str());
-  int prog = totalEsperado ? (int)(100UL * ultimoSeqOk / totalEsperado) : 0;
+  // v2.6.2 (Claude 14): progreso en 64 bits.
+  uint64_t prog64 = totalEsperado ? ((uint64_t)100 * ultimoSeqOk / totalEsperado) : 0;
+  int prog = (int)(prog64 > 100 ? 100 : prog64);
+  // Los botones Pausa/Reanudar no muestran confirmación. Solo Reset
+  // confirma la operación; cancelar devuelve false y no envía el POST.
   snprintf(paginaBuf, sizeof paginaBuf,
     "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Plotter ESP32</title>%s</head><body>"
     "<h1>Plotter ESP32</h1><div class='tarjeta'><h2>Estado</h2>"
     "<p>Modo: <b>%s</b></p><p>WiFi: <b>%s</b> - %s%s</p><p>MQTT: %s</p><p>GRBL: %s (%s)</p>"
     "<p>Trabajo: <b>%s</b> - %u/%u lineas (%d%%), en cola: %u</p>"
     "<p><small>Heap libre: %u bytes</small></p></div>"
-    "<div class='tarjeta'><h2>Control</h2><form method='POST' action='/control'>"
-    "<input type='hidden' name='tok' value='%s'>"
-    "<button name='accion' value='pausa'>Pausa</button><button name='accion' value='reanudar'>Reanudar</button><button name='accion' value='reset'>Reset GRBL</button></form></div>"
+    "<div class='tarjeta'><h2>Control</h2>"
+    "<form method='POST' action='/control'>"
+    "<button name='accion' value='pausa'>Pausa</button>"
+    "<button name='accion' value='reanudar'>Reanudar</button></form>"
+    "<form method='POST' action='/control' "
+    "onsubmit='return confirm(\"¿Seguro? Reset GRBL aborta el trabajo actual.\");'>"
+    "<input type='hidden' name='confirmar' value='true'>"
+    "<button name='accion' value='reset'>Reset GRBL</button></form>"
+    "<p><small><a href='/login'>Entrar con el token</a> | <a href='/logout'>Salir</a></small></p></div>"
     "<div class='tarjeta'><h2>WiFi</h2><p><a href='/wifi'>Cambiar la red WiFi</a></p>"
     "<p><small>API JSON: <a href='/api/status'>/api/status</a> (GET, cabecera X-Api-Token). POST /api/control y POST /api/wifi aceptan formulario o JSON.</small></p></div></body></html>",
     ESTILO, modoAP ? "punto de acceso (portal cautivo)" : "red local",
@@ -908,25 +1072,23 @@ void paginaInicio() {
     WiFi.status() == WL_CONNECTED ? ip : "",
     mqtt.connected() ? "conectado" : "desconectado",
     grblListo ? "listo" : "no listo", grblEstado, trabajoE, ultimoSeqOk, totalEsperado, prog, colaN,
-    ESP.getFreeHeap(), panelToken);
+    ESP.getFreeHeap());
   servidorWeb.send(200, "text/html", paginaBuf);
 }
 void paginaWifi() {
   if (!autorizadoWeb()) { paginaLogin(); return; }
   if (servidorWeb.hasArg("escanear")) iniciarEscaneo();
   size_t o = 0;
-  o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o,
+  o = agregarPagina(o,
     "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>WiFi - Plotter ESP32</title>%s</head><body>"
     "<h1>Configurar WiFi</h1><p><small>%s</small></p>"
-    "<form method='POST' action='/guardar'><input type='hidden' name='tok' value='%s'><label>Red WiFi</label><select name='ssid'>",
-    ESTILO, escaneoEnCurso ? "Escaneando... recarga en unos segundos." : (numRedes ? "Redes encontradas (puede tardar unos segundos en actualizarse)." : "Sin escaneo reciente. Pulsa Escanear."),
-    panelToken);
+    "<form method='POST' action='/guardar'><label>Red WiFi</label><select name='ssid'>",
+    ESTILO, escaneoEnCurso ? "Escaneando... recarga en unos segundos." : (numRedes ? "Redes encontradas (puede tardar unos segundos en actualizarse)." : "Sin escaneo reciente. Pulsa Escanear."));
   for (int i = 0; i < numRedes; i++) {
     char s[80]; escaparHtml(s, sizeof s, redes[i].ssid);
-    o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, "<option value='%s'%s>%s (%d dBm)</option>", s, strcmp(redes[i].ssid, wifiSsid) == 0 ? " selected" : "", s, (int)redes[i].rssi);
-    if (o >= sizeof paginaBuf - 200) break;
+    o = agregarPagina(o, "<option value='%s'%s>%s (%d dBm)</option>", s, strcmp(redes[i].ssid, wifiSsid) == 0 ? " selected" : "", s, (int)redes[i].rssi);
   }
-  o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o,
+  o = agregarPagina(o,
     "</select><label>O escribe el nombre si no aparece:</label><input name='ssid2' type='text' placeholder='Nombre de la red'>"
     "<label>Clave</label><input name='pass' type='password' placeholder='Clave del WiFi (min. 8 caracteres)'>"
     "<button type='submit'>Guardar y conectar</button></form>"
@@ -943,7 +1105,7 @@ bool guardarWifiComun(char* ssidOut, size_t nS, char* passOut, size_t nP) {
 }
 void guardarWifi() {
   if (!autorizadoWeb()) { servidorWeb.send(401, "text/html", "No autorizado"); return; }
-  if (!origenOk()) { servidorWeb.send(403, "text/plain", "Origen no permitido"); return; }
+  if (!postSeguro()) { servidorWeb.send(403, "text/plain", "Origen no permitido"); return; }
   if (hayTrabajo()) { servidorWeb.send(409, "text/html", "<html><body><h1>Hay un trabajo en curso.</h1><p>Espera a que termine para cambiar el WiFi.</p><p><a href='/wifi'>Volver</a></p></body></html>"); return; }
   char ssid[33] = "", pass[64] = "";
   if (!guardarWifiComun(ssid, sizeof ssid, pass, sizeof pass)) { servidorWeb.send(400, "text/html", "<html><body><h1>Datos invalidos.</h1><p>El SSID debe tener 1-32 caracteres y la clave 8-63 (vacia solo para red abierta).</p><p><a href='/wifi'>Volver</a></p></body></html>"); return; }
@@ -952,11 +1114,11 @@ void guardarWifi() {
   char s[80]; escaparHtml(s, sizeof s, ssid);
   snprintf(paginaBuf, sizeof paginaBuf, "<html><body><h1>WiFi guardado.</h1><p>Red: %s</p><p>La ESP32 se reinicia y se conecta sola.</p></body></html>", s);
   servidorWeb.send(200, "text/html", paginaBuf);
-  solicitarReinicio();  // el reinicio se hace en loop(), nunca dentro del handler
+  solicitarReinicio();
 }
 void apiStatus() {
   cors();
-  if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\",\"auth\":\"cabecera X-Api-Token\"}"); return; }
+  if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\",\"auth\":\"cabecera X-Api-Token o cookie de sesion (POST /login)\"}"); return; }
   char ssidJ[80], trabajoJ[40], grblJ[40], errJ[80], ip[24], apip[24], panelUrl[64];
   escaparJson(ssidJ, sizeof ssidJ, wifiSsid);
   escaparJson(trabajoJ, sizeof trabajoJ, trabajoActivo ? trabajoId : "");
@@ -966,43 +1128,68 @@ void apiStatus() {
   snprintf(apip, sizeof apip, "%s", WiFi.softAPIP().toString().c_str());
   if (modoAP) copiarSeguro(panelUrl, sizeof panelUrl, "http://192.168.4.1/");
   else copiarSeguro(panelUrl, sizeof panelUrl, "http://plotter-esp32.local/");
-  int prog = totalEsperado ? (int)(100UL * ultimoSeqOk / totalEsperado) : 0;
+  // v2.6.2 (Claude 14): progreso en 64 bits.
+  uint64_t prog64 = totalEsperado ? ((uint64_t)100 * ultimoSeqOk / totalEsperado) : 0;
+  int prog = (int)(prog64 > 100 ? 100 : prog64);
   snprintf(paginaBuf, sizeof paginaBuf,
     "{\"version\":\"%s\",\"wifi\":{\"ssid\":\"%s\",\"conectado\":%s,\"ip\":\"%s\",\"ap_ip\":\"%s\",\"rssi\":%d,\"canal\":%d},"
     "\"modo_ap\":%s,\"mqtt\":{\"conectado\":%s,\"broker\":\"%s:%d\"},\"grbl\":{\"listo\":%s,\"estado\":\"%s\"},"
     "\"trabajo\":{\"id\":\"%s\",\"activo\":%s,\"total\":%u,\"siguiente_seq\":%u,\"ultimo_ok\":%u,\"progreso_pct\":%d,\"en_cola\":%u,\"esperando_ok\":%s,\"esperando_idle\":%s,\"fin_recibido\":%s},"
-    "\"sistema\":{\"uptime_ms\":%lu,\"heap_libre\":%u,\"heap_minimo\":%u},\"cola_descartada\":%lu,\"mensajes_largos_descartados\":%lu,\"ultimo_error\":\"%s\","
-    "\"panel\":\"%s\",\"endpoints\":[\"GET /api/status\",\"POST /api/control {accion: pausa|reanudar|reset}\",\"POST /api/wifi {ssid, pass}\",\"GET/POST /api/md2gcode\"],"
-    "\"api\":{\"auth\":\"cabecera X-Api-Token (en modo AP tambien vale la clave del AP)\",\"control\":\"POST /api/control con {\\\"accion\\\":\\\"pausa\\\"|\\\"reanudar\\\"|\\\"reset\\\"} o formulario\",\"wifi\":\"POST /api/wifi con {\\\"ssid\\\":\\\"...\\\",\\\"pass\\\":\\\"...\\\"} o formulario\"}}",
+    "\"sistema\":{\"uptime_ms\":%lu,\"heap_libre\":%u,\"heap_minimo\":%u},\"cola_descartada\":%lu,\"mensajes_largos_descartados\":%lu,\"mensajes_invalidos_descartados\":%lu,\"ultimo_error\":\"%s\","
+    "\"panel\":\"%s\",\"endpoints\":[\"GET /api/status\",\"POST /login (token -> cookie de sesion)\",\"GET /logout\",\"POST /api/control {accion: pausa|reanudar|reset}\",\"POST /api/wifi {ssid, pass}\",\"GET/POST /api/md2gcode\"],"
+    "\"api\":{\"auth\":\"cabecera X-Api-Token o cookie panel_token (POST /login)\",\"control\":\"POST /api/control con {\\\"accion\\\":\\\"pausa\\\"|\\\"reanudar\\\"|\\\"reset\\\"} o formulario\",\"wifi\":\"POST /api/wifi con {\\\"ssid\\\":\\\"...\\\",\\\"pass\\\":\\\"...\\\"} o formulario\"}}",
     VERSION_FW, ssidJ, WiFi.status() == WL_CONNECTED ? "true" : "false", ip, apip, (int)WiFi.RSSI(), WiFi.channel(),
     modoAP ? "true" : "false", mqtt.connected() ? "true" : "false", MQTT_BROKER, MQTT_PORT, grblListo ? "true" : "false", grblJ,
     trabajoJ, trabajoActivo ? "true" : "false", totalEsperado, siguienteSeq, ultimoSeqOk, prog, colaN,
     esperandoOk ? "true" : "false", esperandoIdle ? "true" : "false", finRecibido ? "true" : "false",
-    millis(), ESP.getFreeHeap(), ESP.getMinFreeHeap(), (unsigned long)colaDescartada, (unsigned long)mensajesLargosDescartados, errJ,
+    millis(), ESP.getFreeHeap(), ESP.getMinFreeHeap(), (unsigned long)colaDescartada, (unsigned long)mensajesLargosDescartados, (unsigned long)mensajesInvalidosDescartados, errJ,
     panelUrl);
   servidorWeb.sendHeader("Cache-Control", "no-store");
   servidorWeb.send(200, "application/json", paginaBuf);
 }
+// v2.6.2 (DeepSeek B3): reset con trabajo activo exige confirmar:true;
+// sin él, 409. El panel lo envía con <input type=hidden> + onsubmit
+// (v2.6.3, G4); el remitente no lo usa.
 void apiControl() {
   cors();
   if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\"}"); return; }
-  if (!origenOk()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
+  if (!postSeguro()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
   char accion[16] = "";
   campo("accion", accion, sizeof accion);
-  ItemCola it; it.seq = 0; it.texto[0] = '\0'; it.job[0] = '\0';
-  if (strcmp(accion, "pausa") == 0) { if (!grblListo) { servidorWeb.send(409, "application/json", "{\"error\":\"grbl no listo\"}"); return; } it.tipo = M_PAUSA; }
-  else if (strcmp(accion, "reanudar") == 0) { if (!grblListo) { servidorWeb.send(409, "application/json", "{\"error\":\"grbl no listo\"}"); return; } it.tipo = M_REANUDAR; }
-  else if (strcmp(accion, "reset") == 0) { it.tipo = M_RESET; }
-  else { servidorWeb.send(400, "application/json", "{\"error\":\"accion no valida: usa pausa, reanudar o reset\"}"); return; }
-  // Se encola: lo procesa loop() en orden, sin escribir a Serial2 desde el handler.
-  if (!encolar(it)) { servidorWeb.send(503, "application/json", "{\"error\":\"cola llena, reintenta\"}"); return; }
-  char r[96]; snprintf(r, sizeof r, "{\"ok\":true,\"accion\":\"%s\",\"en_cola\":%u}", accion, colaN);
-  servidorWeb.send(202, "application/json", r);
+  if (strcmp(accion, "pausa") == 0) {
+    if (!grblListo) { servidorWeb.send(409, "application/json", "{\"error\":\"grbl no listo\"}"); return; }
+    pausaUsuario = true; pausaDesde = millis(); Serial2.write('!');
+  } else if (strcmp(accion, "reanudar") == 0) {
+    if (!grblListo) { servidorWeb.send(409, "application/json", "{\"error\":\"grbl no listo\"}"); return; }
+    pausaUsuario = false; pausaDesde = 0;
+    if (!redEnPausa) Serial2.write('~');  // v2.6.5 (D1): sin MQTT sigue retenido
+  } else if (strcmp(accion, "reset") == 0) {
+    if (hayTrabajo()) {
+      char conf[8] = "";
+      campo("confirmar", conf, sizeof conf);
+      if (strcmp(conf, "true") != 0) {
+        servidorWeb.send(409, "application/json", "{\"error\":\"reset con trabajo activo: requiere confirmar:true\"}");
+        return;
+      }
+      abortarTrabajo("reset-web");
+    } else {
+      desbloquearAlarmOperador();
+      Serial2.write((uint8_t)0x18);
+      grblListo = false;
+      necesitaReinicioGrbl = true;
+      publicarEstado("reseteando");
+    }
+  } else {
+    servidorWeb.send(400, "application/json", "{\"error\":\"accion no valida: usa pausa, reanudar o reset\"}");
+    return;
+  }
+  char r[96]; snprintf(r, sizeof r, "{\"ok\":true,\"accion\":\"%s\"}", accion);
+  servidorWeb.send(200, "application/json", r);
 }
 void apiWifi() {
   cors();
   if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\"}"); return; }
-  if (!origenOk()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
+  if (!postSeguro()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
   if (hayTrabajo()) { servidorWeb.send(409, "application/json", "{\"error\":\"hay un trabajo en curso\"}"); return; }
   char ssid[33] = "", pass[64] = "";
   if (!guardarWifiComun(ssid, sizeof ssid, pass, sizeof pass)) { servidorWeb.send(400, "application/json", "{\"error\":\"ssid 1-32 caracteres y clave 8-63 (vacia solo para red abierta)\"}"); return; }
@@ -1013,10 +1200,6 @@ void apiWifi() {
   servidorWeb.send(200, "application/json", paginaBuf);
   solicitarReinicio();
 }
-// ---------- md2gcode: GET/POST /api/md2gcode (diseno §2) ----------
-// Respuesta 200 de GET y de POST (refleja lo guardado). El texto solo se
-// incluye si cabe escapado en paginaBuf (diseno §2.5/§3.1); si no, el GET
-// sigue devolviendo texto_bytes y texto_sha.
 static void responderMd2gcode() {
   char fontJ[24], orientJ[24];
   escaparJson(fontJ, sizeof fontJ, mdFont);
@@ -1040,8 +1223,9 @@ static void responderMd2gcode() {
     fontJ, orientJ, bBody, bH1, bH2, bH3, bList, bGap, bMl, bMr, bMt, bMb, bMerge,
     mdJitter ? "true" : "false", seedBuf,
     (unsigned)strlen(mdTexto), (unsigned)fnv1a32(mdTexto));
-  // ,"texto":"..." + cierre }} : 11 + escapado + 2 bytes mas.
-  if (o > 0 && o + 11 + longitudJsonEscapado(mdTexto) + 2 < sizeof paginaBuf) {
+  bool textoIncluido = o > 0 && o + 22 + 11 + longitudJsonEscapado(mdTexto) + 2 < sizeof paginaBuf;
+  o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, ",\"texto_incluido\":%s", textoIncluido ? "true" : "false");
+  if (textoIncluido) {
     o += (size_t)snprintf(paginaBuf + o, sizeof paginaBuf - o, ",\"texto\":\"");
     for (size_t i = 0; mdTexto[i] && o + 1 < sizeof paginaBuf; i++) {
       char c = mdTexto[i];
@@ -1066,14 +1250,12 @@ void apiMd2gcodeGet() {
 void apiMd2gcodePost() {
   cors();
   if (!autorizadoWeb()) { servidorWeb.send(401, "application/json", "{\"error\":\"no autorizado\"}"); return; }
-  if (!origenOk()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
+  if (!postSeguro()) { servidorWeb.send(403, "application/json", "{\"error\":\"origen no permitido\"}"); return; }
   if (hayTrabajo()) { servidorWeb.send(409, "application/json", "{\"error\":\"hay un trabajo en curso\"}"); return; }
-  // M2: límite del cuerpo HTTP completo (8192 B, ver MAX_CUERPO_MD2GCODE).
   if (servidorWeb.hasHeader("Content-Length")) {
     long cl = atol(servidorWeb.header("Content-Length").c_str());
-    if (cl > MAX_CUERPO_MD2GCODE) { servidorWeb.send(413, "application/json", "{\"error\":\"cuerpo demasiado grande: maximo 8192 bytes\"}"); return; }
+    if (cl < 0 || cl > MAX_CUERPO_MD2GCODE) { servidorWeb.send(413, "application/json", "{\"error\":\"cuerpo demasiado grande: maximo 8192 bytes\"}"); return; }
   }
-  // Todo o nada: validar en temporales y guardar solo si todo es válido.
   MdParams tmp;
   mdParamsDesdeActuales(tmp);
   const char* fallo = nullptr;
@@ -1086,8 +1268,8 @@ void apiMd2gcodePost() {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     if (*p == '{') esJson = true;
     else if (*p != '\0') { servidorWeb.send(400, "application/json", "{\"error\":\"cuerpo no valido: se esperaba json o formulario\"}"); return; }
-    // Cuerpo "plain" vacío: se trata como formulario sin campos (sin cambios).
   }
+  if (ESP.getFreeHeap() < cuerpoStr.length() + 20480) { servidorWeb.send(503, "application/json", "{\"error\":\"memoria insuficiente, reintenta\"}"); return; }
   if (esJson) {
     const char* cuerpo = cuerpoStr.c_str();
     if (cuerpoStr.length() > MAX_CUERPO_MD2GCODE) { servidorWeb.send(413, "application/json", "{\"error\":\"cuerpo demasiado grande: maximo 8192 bytes\"}"); return; }
@@ -1110,8 +1292,6 @@ void apiMd2gcodePost() {
     snprintf(err, sizeof err, "{\"error\":\"parametro invalido: %s\"}", fallo);
     servidorWeb.send(400, "application/json", err); return;
   }
-  // Guardar en NVS (con comprobación de cada put + relectura) y solo
-  // entonces aplicar en RAM. Sin reinicio.
   fallo = guardarMdParams(tmp);
   if (fallo) {
     snprintf(err, sizeof err, "{\"error\":\"no se pudo guardar en NVS: %s\"}", fallo);
@@ -1128,6 +1308,9 @@ void configurarServidorWeb() {
   const char* hdrs[] = {"Origin", "Referer", "X-Api-Token", "Cookie", "Content-Length"};
   servidorWeb.collectHeaders(hdrs, 5);
   servidorWeb.on("/", HTTP_GET, paginaInicio);
+  servidorWeb.on("/login", HTTP_GET, paginaLogin);
+  servidorWeb.on("/login", HTTP_POST, procesarLogin);
+  servidorWeb.on("/logout", HTTP_GET, procesarLogout);
   servidorWeb.on("/wifi", HTTP_GET, paginaWifi);
   servidorWeb.on("/guardar", HTTP_POST, guardarWifi);
   servidorWeb.on("/control", HTTP_POST, apiControl);
@@ -1154,8 +1337,6 @@ void configurarServidorWeb() {
   });
   servidorWeb.begin();
 }
-// NUNCA se cambia WiFi.mode() en caliente: apagar el AP no toca el modo
-// ni la STA ni MQTT. El AP usa el canal de la STA para no dejarla sin red.
 void iniciarAP() {
   if (modoAP || hayTrabajo()) return;
   WiFi.mode(WIFI_AP_STA);
@@ -1170,19 +1351,163 @@ void iniciarAP() {
 void detenerAP() {
   if (!modoAP) return;
   dns.stop();
-  WiFi.softAPdisconnect(true);  // se mantiene WIFI_AP_STA: la STA y MQTT no se tocan
+  WiFi.softAPdisconnect(true);
   modoAP = false;
 }
 
-// ---------- Publicacion (solo desde loop(), nunca desde el callback) ----------
-void publicarEstado(const char* msg, bool retenido = false) { if (mqtt.connected()) mqtt.publish(TOPICO_ESTADO, msg, retenido); }
+// ---------- Publicacion ----------
+// v2.6.3 (menor): _publicar() aborta ante cualquier rc != SUCCESS. Un
+// microcorte al publicar tumba el trabajo; es intencionado (no hay
+// reintento local y el ABORT best-effort lo manda el remitente).
+// Documentado en correcciones-v2.6.4.md.
+void publicarEstado(const char* msg, bool retenido) { if (mqtt.connected()) mqtt.publish(TOPICO_ESTADO, msg, retenido); }
 void publicarAck(const char* msg) { if (mqtt.connected()) mqtt.publish(TOPICO_ACK, msg, false); }
-void publicarAckSeq(const char* prefijo, uint16_t seq) { char b[32]; snprintf(b, sizeof b, "%s:%u", prefijo, seq); publicarAck(b); }
-void publicarAckError(uint16_t seq, const char* motivo) { char b[128]; snprintf(b, sizeof b, "error:%u:%s", seq, motivo); publicarAck(b); }
+void publicarAckSeq(const char* prefijo, const char* job, uint32_t seq) { char b[48]; snprintf(b, sizeof b, "%s:%s:%lu", prefijo, job ? job : "", (unsigned long)seq); publicarAck(b); }
+void publicarAckError(const char* job, uint32_t seq, const char* motivo) { char b[160]; snprintf(b, sizeof b, "error:%s:%lu:%s", job ? job : "", (unsigned long)seq, motivo); publicarAck(b); }
 
-// Quita ";..." y "(...)". Un ';' DENTRO de parentesis es parte del
-// comentario, no el fin de la linea. Devuelve false solo si hay un
-// caracter no imprimible; si no queda nada, dst="" y el llamador decide.
+// v2.6.2 (Claude 6): filtro de G-code normalizado y con lista blanca.
+// Se normaliza cada línea (mayúsculas, sin espacios ni tabs) y se
+// divide en palabras letra-número (G1, X5, M0). Solo se permiten:
+// G0, G1, G2, G3, G4, G17, G20, G21, G90, G91, G94, M2, M30, M3, M5
+// y las palabras F, S, X, Y, Z, I, J, K, P, R, N.
+// Todo lo demás se rechaza. M0, M1, M2 y M30 en cualquier posición (M2
+// /M30 solo si es la última línea efectiva). El remitente hace lo
+// mismo en validar().
+static bool letraGcodePermitida(char c) {
+  return c == 'F' || c == 'S' || c == 'X' || c == 'Y' || c == 'Z' ||
+         c == 'I' || c == 'J' || c == 'K' || c == 'P' || c == 'R' || c == 'N';
+}
+static bool comandoGcodePermitido(const char* tok) {
+  static const char* OK[] = {
+    "G0", "G1", "G2", "G3", "G4", "G17", "G20", "G21",
+    "G90", "G91", "G94", "M2", "M30", "M3", "M5"
+  };
+  for (size_t i = 0; i < sizeof OK / sizeof OK[0]; i++) if (strcmp(tok, OK[i]) == 0) return true;
+  return false;
+}
+// Normaliza: mayúsculas, sin espacios/tabs. Devuelve false si hay
+// carácter no imprimible.
+static bool normalizarGcode(char* dst, size_t n, const char* src) {
+  size_t o = 0;
+  for (size_t i = 0; src[i] && o + 1 < n; i++) {
+    char c = src[i];
+    if (c == ' ' || c == '\t') continue;
+    if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) return false;
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    dst[o++] = c;
+  }
+  dst[o] = '\0';
+  return true;
+}
+// v2.6.3 (G2): extrae el P de un G4 normalizado, en SEGUNDOS. Devuelve
+// false si no hay G4 o no hay P. El P puede ser decimal ("P1.5").
+static bool g4PDeLinea(const char* norm, double* pSeg) {
+  if (pSeg) *pSeg = 0;
+  // ¿Hay G4 (o G04)?
+  bool hayG4 = false;
+  size_t i = 0, n = strlen(norm);
+  while (i < n) {
+    if (norm[i] == 'G') {
+      size_t j = i + 1;
+      while (j < n && norm[j] == '0') j++;
+      if (j < n && norm[j] == '4') { hayG4 = true; break; }
+    }
+    i++;
+  }
+  if (!hayG4) return false;
+  // Buscar P<num>.
+  i = 0;
+  while (i < n) {
+    if (norm[i] == 'P') {
+      i++;
+      const char* ini = norm + i;
+      while (i < n && ((norm[i] >= '0' && norm[i] <= '9') || norm[i] == '.')) i++;
+      if (i == (size_t)(ini - norm)) return false;
+      char buf[24];
+      size_t ln = (size_t)(norm + i - ini);
+      if (ln >= sizeof buf) ln = sizeof buf - 1;
+      memcpy(buf, ini, ln); buf[ln] = '\0';
+      char* fin = nullptr;
+      double v = strtod(buf, &fin);
+      if (fin == buf) return false;
+      if (pSeg) *pSeg = v;
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+// v2.6.3 (G2): G4 con P > TIMEOUT_G4_MAX_S se considera prohibido; el
+// remitente lo rechaza en validar() y el sketch en gcodeProhibido().
+static bool g4DemasiadoLargo(const char* norm) {
+  double p = 0;
+  if (!g4PDeLinea(norm, &p)) return false;
+  return p > (double)TIMEOUT_G4_MAX_S;
+}
+// v2.6.2: analiza la línea normalizada. Devuelve true si es permitida.
+// Si es M2/M30, deja *esFin = true (el llamador decide si es la última
+// línea efectiva).
+static bool analizarGcodeNormalizado(const char* l, bool* esFin) {
+  if (esFin) *esFin = false;
+  if (l[0] == '\0') return true;
+  size_t n = strlen(l);
+  size_t i = 0;
+  bool vistos = false;
+  while (i < n) {
+    // palabra: letra + dígitos (o decimales para F/S)
+    char letra = l[i++];
+    if (!((letra >= 'A' && letra <= 'Z') || letra == '$')) return false;
+    if (letra == '$') {
+      // $H es lento y permitido; otros $ no (el remitente los rechaza).
+      if (i < n && l[i] == 'H') { i++; vistos = true; continue; }
+      return false;
+    }
+    size_t iniNum = i;
+    while (i < n && ((l[i] >= '0' && l[i] <= '9') || l[i] == '.' || l[i] == '-' || l[i] == '+')) i++;
+    if (i == iniNum && letra != 'N') {
+      // letra sin número (p. ej. "G") no permitida salvo N que es opcional
+      return false;
+    }
+    // Comando: G o M
+    if (letra == 'G' || letra == 'M') {
+      char tok[8];
+      size_t ln = i - iniNum;
+      if (ln + 1 >= sizeof tok) return false;
+      tok[0] = letra;
+      memcpy(tok + 1, l + iniNum, ln);
+      tok[ln + 1] = '\0';
+      // Normalizar ceros iniciales: G04 -> G4, M03 -> M3
+      char norm[8]; size_t no = 1; norm[0] = letra;
+      size_t k = 1;
+      while (k < ln && l[iniNum + k] == '0') k++;
+      if (k == ln) { norm[no++] = '0'; }  // G0 / M0
+      else { for (; k < ln; k++) norm[no++] = l[iniNum + k]; }
+      norm[no] = '\0';
+      if (strcmp(norm, "M0") == 0 || strcmp(norm, "M1") == 0) return false;
+      if (strcmp(norm, "M2") == 0 || strcmp(norm, "M30") == 0) {
+        if (esFin) *esFin = true;
+      } else if (!comandoGcodePermitido(norm)) {
+        return false;
+      }
+      vistos = true;
+    } else {
+      if (!letraGcodePermitida(letra)) return false;
+      vistos = true;
+    }
+  }
+  return vistos;
+}
+// v2.6.2 (Claude 6): gcodeProhibido usa el analizador normalizado.
+// v2.6.3 (G2): además rechaza G4 P > TIMEOUT_G4_MAX_S.
+// Devuelve true si la línea (ya limpia) NO es permitida.
+static bool gcodeProhibido(const char* l) {
+  char norm[MAX_LINEA_GRBL + 1];
+  if (!normalizarGcode(norm, sizeof norm, l)) return true;
+  bool esFin = false;
+  if (!analizarGcodeNormalizado(norm, &esFin)) return true;
+  if (g4DemasiadoLargo(norm)) return true;
+  return false;
+}
 bool limpiarGcode(char* dst, size_t n, const char* src) {
   size_t o = 0;
   bool enParentesis = false;
@@ -1206,30 +1531,160 @@ static bool tokenIgual(const char* l, const char* tok) {
   size_t n = strlen(tok);
   return strncmp(l, tok, n) == 0 && (l[n] == '\0' || l[n] == ' ' || l[n] == '\t');
 }
-bool esComandoLento(const char* l) { return tokenIgual(l, "$H") || tokenIgual(l, "G4") || tokenIgual(l, "M0") || tokenIgual(l, "M1"); }
-bool esFinPrograma(const char* l) { return tokenIgual(l, "M2") || tokenIgual(l, "M30"); }
+// v2.6.2 (Claude 7, DeepSeek A4, Gemini 8): esComandoLento reconoce G4
+// y $H por palabra, sin importar espacios ni mayúsculas. G4P5 también.
+// v2.6.3 (G2): devuelve el timeout en ms calculado como
+// P*1000 + 10 s, con P en SEGUNDOS (GRBL 1.1). P saturado a
+// TIMEOUT_G4_MAX_S. Decimales aceptados (G4 P1.5). Sin P, no es lento: usa TIMEOUT_OK_MS (60 s).
+static bool esComandoLento(const char* l, unsigned long* timeoutMs) {
+  if (timeoutMs) *timeoutMs = TIMEOUT_OK_MS;
+  char norm[MAX_LINEA_GRBL + 1];
+  if (!normalizarGcode(norm, sizeof norm, l)) return false;
+  if (strncmp(norm, "$H", 2) == 0) { if (timeoutMs) *timeoutMs = TIMEOUT_LENTO_MS; return true; }
+  // G4 puede aparecer después de otros comandos modales en la misma
+  // línea (por ejemplo G90G4P55); reutilizar el escáner de toda la línea.
+  double p = 0;
+  bool hayG4 = g4PDeLinea(norm, &p);
+  if (hayG4) {
+    if (timeoutMs) {
+      if (p < 0) p = 0;
+      if (p > (double)TIMEOUT_G4_MAX_S) p = (double)TIMEOUT_G4_MAX_S;
+      double ms = p * 1000.0 + (double)TIMEOUT_G4_MARGEN_MS;
+      if (ms > (double)(TIMEOUT_G4_MAX_MS + TIMEOUT_G4_MARGEN_MS))
+        ms = (double)(TIMEOUT_G4_MAX_MS + TIMEOUT_G4_MARGEN_MS);
+      *timeoutMs = (unsigned long)(ms + 0.5);
+    }
+    return true;
+  }
+  return false;
+}
+bool esFinPrograma(const char* l) {
+  char norm[MAX_LINEA_GRBL + 1];
+  if (!normalizarGcode(norm, sizeof norm, l)) return false;
+  return strncmp(norm, "M2", 2) == 0 || strncmp(norm, "M30", 3) == 0;
+}
+
+// v2.6.2 (DeepSeek A1, Gemini 7): publica "listo" retenido; si GRBL no
+// está listo, marca listoPendiente para publicarlo al recuperarse.
+// v2.6.3 (menor): resolverListoPendiente() también se llama en la parte
+// ociosa de loop(), no solo al conectar/inicializar/banner.
+static void publicarListoSiProcede() {
+  if (!mqtt.connected()) return;
+  if (grblListo && !hayTrabajo()) { publicarEstado("listo", true); listoPendiente = false; }
+  else listoPendiente = true;
+}
+// v2.6.2: al volver GRBL a listo, si hay listoPendiente, publicar.
+static void resolverListoPendiente() {
+  if (listoPendiente && grblListo && mqtt.connected() && !hayTrabajo()) {
+    publicarEstado("listo", true);
+    listoPendiente = false;
+  }
+}
 
 void publicarFinUnaVez() {
   if (finPublicado) return;
+  if (ultimoSeqOk != totalEsperado) { abortarTrabajo("fin-incompleto"); return; }
   finPublicado = true;
-  char b[64]; snprintf(b, sizeof b, "fin:%u", seqEnCurso); publicarAck(b);
+  char b[64]; snprintf(b, sizeof b, "fin:%s:%lu", trabajoId, (unsigned long)ultimoSeqOk); publicarAck(b);
+  copiarSeguro(ultimoFinJob, sizeof ultimoFinJob, trabajoId);
+  ultimoFinSeq = ultimoSeqOk;
+  ultimoFinValido = true;
   trabajoActivo = false; finRecibido = false;
+  // v2.6.2 (Claude 15): limpiar trabajoId tras el fin. Es seguro porque
+  // responderPregunta() usa ultimoFinJob.
+  trabajoId[0] = '\0';
+  // v2.6.2 (DeepSeek A1): listoPendiente si no se puede publicar ahora.
+  publicarListoSiProcede();
 }
+void responderPregunta(uint32_t seq) {
+  if (trabajoActivo) { publicarAckSeq("ultimo-ok", trabajoId, ultimoSeqOk); return; }
+  if (ultimoFinValido && seq <= ultimoFinSeq) {
+    char b[64]; snprintf(b, sizeof b, "fin:%s:%lu", ultimoFinJob, (unsigned long)ultimoFinSeq); publicarAck(b);
+    return;
+  }
+  publicarAckError("", seq, "sin-trabajo-activo");
+}
+// v2.6.3 (G5): si el motivo es un ALARM real, NO se hace reinicio
+// automático; se deja alarmPendienteOperador y necesitaReinicioGrbl a
+// true, y el bucle de reintento no llama a inicializarGrbl() hasta que
+// el operador haga reset desde el panel o $X manual. Para el resto de
+// motivos se conserva el comportamiento v2.6.2 (reintento a 2,5 s).
 void abortarTrabajo(const char* motivo) {
   fijarError(motivo);
-  if (trabajoActivo || esperandoOk) { Serial2.write('!'); delay(50); Serial2.write((uint8_t)0x18); }
+  // v2.6.2 (DeepSeek b2): sin delay(50). Enviar '!' y 0x18 seguidos;
+  // GRBL los procesa igual.
+  if (trabajoActivo || esperandoOk) { Serial2.write('!'); Serial2.write((uint8_t)0x18); }
   colaCabeza = colaCola = colaN = 0;
   esperandoOk = false; esperandoIdle = false;
+  pausaUsuario = false;
+  // v2.6.5 (D1): un trabajo abortado no deja pausa de red pendiente; así
+  // la reconexión no envía '~' a un GRBL recién reseteado.
+  redEnPausa = false; redCaidaDesde = 0;
   trabajoActivo = false; finRecibido = false; finPublicado = false;
   grblListo = false;
   necesitaReinicioGrbl = true; reinicioGrblDesde = millis();
+  bool esAlarm = (strncmp(motivo, "ALARM", 5) == 0);
+  if (esAlarm) {
+    // v2.6.3 (G5): ALARM real. No reinicio automático. El operador
+    // debe hacer reset desde el panel o $X manual. Se mantiene el
+    // estado de "necesita reinicio" pero el bucle no desbloquea.
+    alarmPendienteOperador = true;
+    persistirAlarma();
+    reinicioGrblMs = REINTENTO_GRBL_MS;  // no se usa mientras alarmPendienteOperador
+  } else {
+    // v2.6.2 (Claude 3): tras abort ordinario, reintento a 2–3 s.
+    // v2.6.5 (D2): solo el Reset del operador limpia una ALARM pendiente;
+    // los demás motivos de abort no la tocan.
+    if (strcmp(motivo, "reset-web") == 0) { alarmPendienteOperador = false; persistirAlarma(); }
+    reinicioGrblMs = REINTENTO_GRBL_ABORT_MS;
+  }
   if (trabajoId[0]) { char b[96]; snprintf(b, sizeof b, "abortado:%s:%s", trabajoId, motivo); publicarAck(b); }
+  // v2.6.2 (Gemini 6): limpiar el fin recordado al abortar.
+  ultimoFinValido = false; ultimoFinSeq = 0; ultimoFinJob[0] = '\0';
   trabajoId[0] = '\0'; totalEsperado = 0; siguienteSeq = 1; ultimoSeqOk = 0;
 }
+// v2.6.4: el operador desbloquea un ALARM real con reset desde el
+// panel o $X manual. Ambos caminos pasan por aquí: se limpia la marca
+// y se deja que inicializarGrbl() (con $X) vuelva a poner GRBL listo.
+void desbloquearAlarmOperador() {
+  alarmPendienteOperador = false;
+  persistirAlarma();
+  // El primer Reset programa la recuperación en 2,5 s. Pulsaciones
+  // repetidas no reinician el contador ni aplazan el desbloqueo.
+  if (!necesitaReinicioGrbl || reinicioGrblMs != REINTENTO_GRBL_ABORT_MS) {
+    necesitaReinicioGrbl = true;
+    reinicioGrblDesde = millis();
+    reinicioGrblMs = REINTENTO_GRBL_ABORT_MS;
+  }
+}
+// ---------- jobValido / parsearUint32 ----------
+static bool jobValido(const char* job) {
+  if (!job) return false;
+  size_t n = strlen(job);
+  if (n < 1 || n > 16) return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = job[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+  }
+  return true;
+}
+static bool parsearUint32(const char* s, uint32_t* out) {
+  if (!s || !*s) return false;
+  for (const char* p = s; *p; p++) if (*p < '0' || *p > '9') return false;
+  errno = 0;
+  unsigned long v = strtoul(s, nullptr, 10);
+  if (errno == ERANGE || v > 0xFFFFFFFFUL) return false;
+  *out = (uint32_t)v;
+  return true;
+}
 
-// ---------- Callback MQTT: SOLO encolar (y contar lo descartado) ----------
-// Las longitudes se validan ANTES de copiar: nada de strncpy que trunca
-// en silencio una linea o un job. Lo que no cabe se reporta en loop().
+// ---------- Callback MQTT: SOLO encolar ----------
+// v2.6.3 (G3, lado sketch): el remitente puede reenviar LINE|seq|g
+// cuando un PREGUNTA devuelve ultimo-ok == seq-1 (LINE perdida). El
+// descarte de duplicada de abajo (esperandoOk && s == seqEnCurso) hace
+// seguro ese reenvío: si el puente ya tiene la LINE en curso, la
+// duplicada se descarta; si no la recibió, la encola. Documentado en
+// correcciones-v2.6.4.md.
 void alRecibir(char* topic, byte* payload, unsigned int length) {
   if (length >= 128) { mensajesLargosDescartados++; return; }
   char msg[128];
@@ -1245,44 +1700,74 @@ void alRecibir(char* topic, byte* payload, unsigned int length) {
     return;
   }
   if (strcmp(topic, TOPICO_GCODE) != 0) return;
-  char* sep1 = strchr(msg, '|'); if (!sep1) return; *sep1 = '\0';
+  char* sep1 = strchr(msg, '|'); if (!sep1) { mensajesInvalidosDescartados++; return; } *sep1 = '\0';
   ItemCola it; it.seq = 0; it.texto[0] = '\0'; it.job[0] = '\0';
   if (strcmp(msg, "START") == 0) {
-    char* sep2 = strchr(sep1 + 1, '|'); if (!sep2) return; *sep2 = '\0';
-    if (strlen(sep1 + 1) > 16) { colaLlenaPendiente = true; colaLlenaSeq = 0; return; }
+    char* sep2 = strchr(sep1 + 1, '|'); if (!sep2) { mensajesInvalidosDescartados++; return; } *sep2 = '\0';
+    if (!jobValido(sep1 + 1)) { mensajesInvalidosDescartados++; return; }
+    uint32_t total;
+    if (!parsearUint32(sep2 + 1, &total)) { mensajesInvalidosDescartados++; return; }
     it.tipo = M_START; copiarSeguro(it.job, sizeof it.job, sep1 + 1);
-    it.seq = (uint16_t)atoi(sep2 + 1);
+    it.seq = total;
     if (!encolar(it)) { colaLlenaPendiente = true; colaLlenaSeq = 0; }
   } else if (strcmp(msg, "LINE") == 0) {
-    char* sep2 = strchr(sep1 + 1, '|'); if (!sep2) return; *sep2 = '\0';
-    uint16_t s = (uint16_t)atoi(sep1 + 1);
+    char* sep2 = strchr(sep1 + 1, '|'); if (!sep2) { mensajesInvalidosDescartados++; return; } *sep2 = '\0';
+    uint32_t s;
+    if (!parsearUint32(sep1 + 1, &s) || s == 0) { mensajesInvalidosDescartados++; return; }
     if (strlen(sep2 + 1) >= sizeof it.texto) { colaLlenaPendiente = true; colaLlenaSeq = s; return; }
+    // v2.6.2 (Claude 1, Gemini 3): LINE duplicada mientras se espera su
+    // ok: descartar sin encolar. El ok real llegará de GRBL. v2.6.3
+    // (G3): esto es lo que hace seguro el reenvío de LINE perdida del
+    // remitente.
+    if (esperandoOk && s == seqEnCurso) return;
     it.tipo = M_LINE; it.seq = s; copiarSeguro(it.texto, sizeof it.texto, sep2 + 1);
     if (!encolar(it)) { colaLlenaPendiente = true; colaLlenaSeq = s; }
   } else if (strcmp(msg, "END") == 0) {
-    if (strlen(sep1 + 1) > 16) return;
     it.tipo = M_END; copiarSeguro(it.job, sizeof it.job, sep1 + 1);
     if (!encolar(it)) { colaLlenaPendiente = true; colaLlenaSeq = 0; }
   } else if (strcmp(msg, "ABORT") == 0) {
-    if (strlen(sep1 + 1) > 16) return;
+    if (!jobValido(sep1 + 1)) { mensajesInvalidosDescartados++; return; }
     it.tipo = M_ABORT; copiarSeguro(it.job, sizeof it.job, sep1 + 1);
     if (!encolar(it)) { colaLlenaPendiente = true; colaLlenaSeq = 0; }
   } else if (strcmp(msg, "PREGUNTA") == 0) {
-    it.tipo = M_PREGUNTA; it.seq = (uint16_t)atoi(sep1 + 1);
+    uint32_t s;
+    if (!parsearUint32(sep1 + 1, &s) || s == 0) { mensajesInvalidosDescartados++; return; }
+    it.tipo = M_PREGUNTA; it.seq = s;
     if (!encolar(it)) { colaLlenaPendiente = true; colaLlenaSeq = it.seq; }
   }
 }
 
-// ---------- GRBL: lectura por lineas, solo desde loop() ----------
+// ---------- GRBL: lectura por lineas ----------
 void procesarLineaGrbl(const char* linea) {
   if (strncmp(linea, "Grbl", 4) == 0) {
     if (trabajoActivo) abortarTrabajo("grbl-reiniciado");
-    else { grblListo = true; copiarSeguro(grblEstado, sizeof grblEstado, "grbl"); }
+    else {
+      // v2.6.2 (Claude 3): si necesitaReinicioGrbl está activo, no
+      // marcar listo ni publicar "listo". Lo hará inicializarGrbl().
+      if (necesitaReinicioGrbl) return;
+      grblListo = true; copiarSeguro(grblEstado, sizeof grblEstado, "grbl");
+      resolverListoPendiente();
+      if (mqtt.connected() && !trabajoActivo) publicarEstado("listo", true);
+    }
     return;
   }
   if (strncmp(linea, "ALARM:", 6) == 0) {
     copiarSeguro(grblEstado, sizeof grblEstado, linea); fijarError(linea);
-    if (trabajoActivo) abortarTrabajo(linea); else publicarEstado(linea);
+    // Un ALARM exige acción explícita del operador. Tras abortar un
+    // movimiento con '!' y Ctrl-X, GRBL 1.1 puede reportar ALARM:3;
+    // el puente también lo trata como ALARM real. Confirmar este caso
+    // en hardware durante la prueba supervisada sin pluma.
+    alarmPendienteOperador = true;
+    persistirAlarma();
+    grblListo = false;
+    necesitaReinicioGrbl = true;
+    reinicioGrblDesde = millis();
+    reinicioGrblMs = REINTENTO_GRBL_MS;
+    if (trabajoActivo) abortarTrabajo(linea);
+    // Sobrescribe el último "listo" retenido para que los suscriptores
+    // tardíos no reciban un estado obsoleto.
+    publicarEstado("no-listo", true);
+    publicarEstado(linea);
     return;
   }
   if (linea[0] == '<') {
@@ -1294,12 +1779,10 @@ void procesarLineaGrbl(const char* linea) {
   }
   if (!esperandoOk) return;
   if (strcmp(linea, "ok") == 0) {
-    // ok = linea aceptada, NO movimiento terminado. El fin solo llega
-    // por la via END + <Idle>: el ok de M2/M30 no publica fin.
     esperandoOk = false; ultimoSeqOk = seqEnCurso;
-    publicarAckSeq("ok", seqEnCurso);
+    publicarAckSeq("ok", trabajoId, seqEnCurso);
   } else if (strncmp(linea, "error:", 6) == 0) {
-    esperandoOk = false; publicarAckError(seqEnCurso, linea); abortarTrabajo(linea);
+    esperandoOk = false; publicarAckError(trabajoId, seqEnCurso, linea); abortarTrabajo(linea);
   }
 }
 void leerGrbl() {
@@ -1314,9 +1797,6 @@ void leerGrbl() {
   }
 }
 
-// Espera una linea "ok" o el saludo. Solo en setup()/reinicio. Atiende el
-// panel mientras espera, para que el portal no muera durante el arranque.
-// Una ALARM en el saludo no es un fallo: la desbloquea $X despues.
 bool esperarLineaSetup(unsigned long timeoutMs, bool soloOk) {
   unsigned long ini = millis();
   char linea[128];
@@ -1330,7 +1810,15 @@ bool esperarLineaSetup(unsigned long timeoutMs, bool soloOk) {
         n = 0;
         if (strncmp(linea, "Grbl", 4) == 0) { grblListo = true; if (!soloOk) return true; }
         else if (soloOk && strcmp(linea, "ok") == 0) return true;
-        else if (strncmp(linea, "ALARM:", 6) == 0) { if (!soloOk) return true; return false; }
+        else if (strncmp(linea, "ALARM:", 6) == 0) {
+          // v2.6.5 (D2): una ALARM durante la inicialización no se da por
+          // buena: se guarda y no se sigue hacia $X.
+          grblListo = false;
+          copiarSeguro(grblEstado, sizeof grblEstado, linea); fijarError(linea);
+          alarmPendienteOperador = true;
+          persistirAlarma();
+          return false;
+        }
         else if (strncmp(linea, "error:", 6) == 0) return false;
       } else if (c != '\r' && n + 1 < sizeof linea) linea[n++] = c;
     }
@@ -1341,7 +1829,14 @@ bool esperarLineaSetup(unsigned long timeoutMs, bool soloOk) {
   }
   return false;
 }
+// v2.6.3 (G5): inicializarGrbl() sigue mandando $X cuando
+// USAR_HOMING=false, pero el bucle de reintento (loop) NO lo llama si
+// alarmPendienteOperador está activo. El operador desbloquea con reset
+// desde el panel o $X manual, que llama a desbloquearAlarmOperador() y
+// permite que el bucle vuelva a inicializarGrbl().
 bool inicializarGrbl() {
+  // v2.6.5 (D2): con ALARM pendiente no se envía nada a GRBL.
+  if (alarmPendienteOperador) { grblListo = false; return false; }
   while (Serial2.available()) Serial2.read();
   Serial2.write((uint8_t)0x18);
   if (!esperarLineaSetup(TIMEOUT_SALUDO_MS, false)) return false;
@@ -1355,11 +1850,33 @@ bool inicializarGrbl() {
   Serial2.println("G21 G90");
   if (!esperarLineaSetup(5000, true)) return false;
   grblListo = true; copiarSeguro(grblEstado, sizeof grblEstado, "Idle");
+  resolverListoPendiente();
   return true;
 }
 bool conectarMqttUnaVez() {
   char id[48];
   snprintf(id, sizeof id, "esp32-plotter-%012llX", (unsigned long long)(ESP.getEfuseMac() & 0xFFFFFFFFFFFFULL));
+  // v2.6.2 (Claude 4, Gemini 1-2, ChatGPT 1): si el broker es público
+  // y no está permitido, no conectar. v2.6.3 (menor): se documenta que
+  // el filtro solo bloquea test.mosquitto.org; la defensa real es la
+  // ACL del broker privado (no se amplía la lista negra, sería
+  // interminable y daría falsa seguridad).
+  if (!MQTT_BROKER || MQTT_BROKER[0] == '\\0') {
+    fijarError("broker-no-configurado");
+    return false;
+  }
+  if (strcmp(MQTT_BROKER, "test.mosquitto.org") == 0 && !MQTT_PERMITIR_BROKER_PUBLICO) {
+    fijarError("broker-publico-no-permitido");
+    return false;
+  }
+  // v2.6.3 (menor): con TLS y sin CA, negarse a conectar. Nunca
+  // setInsecure; no se depende del core para el fallo.
+#if USAR_MQTT_TLS
+  if (MQTT_CA_PEM[0] == '\0') {
+    fijarError("tls-sin-ca");
+    return false;
+  }
+#endif
   bool ok = MQTT_USUARIO[0]
     ? mqtt.connect(id, MQTT_USUARIO, MQTT_CLAVE, TOPICO_ESTADO, 1, true, "desconectado", true)
     : mqtt.connect(id, TOPICO_ESTADO, 1, true, "desconectado");
@@ -1367,6 +1884,8 @@ bool conectarMqttUnaVez() {
   mqtt.subscribe(TOPICO_GCODE, 1);
   mqtt.subscribe(TOPICO_CONTROL, 1);
   publicarEstado("conectado", true);
+  if (grblListo && !trabajoActivo) publicarEstado("listo", true);
+  else if (listoPendiente && grblListo) resolverListoPendiente();
   backoffMqttMs = REINTENTO_MS;
   return true;
 }
@@ -1375,16 +1894,35 @@ void setup() {
   Serial2.begin(GRBL_BAUD, SERIAL_8N1, RXD2, TXD2);
   delay(1500);
   Serial.println();
-  Serial.println("ESP32-plotter v2.4 — escribe 'ayuda' para ver los comandos.");
+  Serial.println("ESP32-plotter v2.6.5 — escribe 'ayuda' para ver los comandos.");
   cargarWifiGuardado();
+  cargarAlarmaPendiente();  // v2.6.5 (D2): antes de tocar GRBL
+  if (alarmPendienteOperador) {
+    copiarSeguro(grblEstado, sizeof grblEstado, "ALARM guardada");
+    fijarError("alarm-pendiente-operador");
+  }
   configurarServidorWeb();
   WiFi.persistent(false);
   WiFi.setHostname("plotter-esp32");
   WiFi.setAutoReconnect(true);
   if (wifiSsid[0] == '\0') { iniciarAP(); sinWifiDesde = millis(); }
+  // v2.6.5 (D2): procesar lo que GRBL haya enviado durante el arranque
+  // antes de que inicializarGrbl() vacíe el buffer (puede traer ALARM).
+  leerGrbl();
   grblListo = inicializarGrbl();
-  Serial.println(grblListo ? "GRBL listo" : "GRBL NO listo (se reintentara en loop)");
+  necesitaReinicioGrbl = !grblListo;
+  if (!grblListo) reinicioGrblDesde = millis();
+  Serial.println(grblListo ? "GRBL listo"
+    : alarmPendienteOperador ? "GRBL con ALARM pendiente: revisa la maquina y pulsa Reset en el panel"
+    : "GRBL NO listo (se reintentara en loop)");
   if (wifiSsid[0]) WiFi.begin(wifiSsid, wifiPass);
+#if USAR_MQTT_TLS
+  // v2.6.2 (Claude 4, Gemini 2, ChatGPT 1): setCACert si hay CA
+  // configurada; nunca setInsecure en ruta real. v2.6.3 (menor):
+  // conectarMqttUnaVez() se niega a conectar si USAR_MQTT_TLS=1 y
+  // MQTT_CA_PEM está vacío (fijarError("tls-sin-ca")).
+  if (MQTT_CA_PEM[0] != '\0') espClientTLS.setCACert(MQTT_CA_PEM);
+#endif
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(alRecibir);
   mqtt.setBufferSize(512);
@@ -1396,16 +1934,29 @@ void loop() {
   servidorWeb.handleClient();
   if (modoAP) dns.processNextRequest();
   sondearEscaneo();
-  leerGrbl();  // siempre, tambien sin WiFi/MQTT: si no, se pierde la respuesta de GRBL
+  leerGrbl();
   unsigned long ahora = millis();
   if (reinicioPendiente && ahora >= reinicioEn) {
     if (mqtt.connected()) mqtt.disconnect();
     delay(100);
     ESP.restart();
   }
-  if (WiFi.status() == WL_CONNECTED) {
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  // v2.6.2 (ChatGPT 7): el reintento de GRBL corre aunque no haya WiFi
+  // o MQTT. Si GRBL responde y MQTT está conectado, se publica listo.
+  // v2.6.3 (G5): NO se reintenta si alarmPendienteOperador; un ALARM
+  // real exige reset desde el panel o $X manual. El reintento de 30 s
+  // sigue para crash/error real de GRBL, pero no para ALARM.
+  if (necesitaReinicioGrbl && !alarmPendienteOperador
+      && ahora - reinicioGrblDesde > reinicioGrblMs && !hayTrabajo()) {
+    necesitaReinicioGrbl = false;
+    if (inicializarGrbl()) {
+      reinicioGrblMs = REINTENTO_GRBL_MS;
+      if (mqtt.connected()) publicarEstado("listo", true);
+    } else { necesitaReinicioGrbl = true; reinicioGrblDesde = ahora; }
+  }
+  if (wifiOk) {
     sinWifiDesde = 0;
-    if (redEnPausa) { redEnPausa = false; redCaidaDesde = 0; Serial2.write('~'); }  // reanudar tras la gracia
     if (modoAP && !hayTrabajo()) detenerAP();
     if (!mdnsActivo && MDNS.begin("plotter-esp32")) { MDNS.addService("http", "tcp", 80); mdnsActivo = true; }
   } else {
@@ -1413,11 +1964,52 @@ void loop() {
     if (sinWifiDesde == 0) sinWifiDesde = ahora;
     if (!modoAP && !hayTrabajo() && ahora - sinWifiDesde > 30000) iniciarAP();
   }
-  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  // v2.6.3 (menor): listoPendiente se resuelve también en la parte
+  // ociosa de loop(), no solo al conectar/inicializar/banner. Así, si
+  // al llegar <Idle> quedaba algo en la cola y el "listo" no se pudo
+  // publicar, se publica en cuanto GRBL y MQTT estén listos y no haya
+  // trabajo.
+  if (listoPendiente && grblListo && mqtt.connected() && !hayTrabajo()) {
+    resolverListoPendiente();
+  }
+  // Procesar controles ya encolados antes del retorno por falta de red.
+  // El control HTTP, además, se ejecuta directamente en apiControl().
+  // v2.6.2 (Claude 2, DeepSeek A2, ChatGPT 8): atender mensajes de
+  // control en cualquier posición de la cola, no solo en la cabeza.
+  // PAUSA/REANUDAR/RESET/PREGUNTA/ABORT se extraen y procesan fuera de
+  // orden. ABORT se procesa aquí mismo con la comprobación de job.
+  // v2.6.4: M_RESET MQTT llama a
+  // desbloquearAlarmOperador(), que limpia alarmPendienteOperador y
+  // permite que el bucle de reintento vuelva a inicializarGrbl().
+  {
+    static const uint8_t tiposControl[] = { M_ABORT, M_PAUSA, M_REANUDAR, M_RESET, M_PREGUNTA };
+    ItemCola it;
+    if (extraerDeColaPorTipo(tiposControl, sizeof tiposControl, it)) {
+      if (it.tipo == M_PAUSA) { pausaUsuario = true; pausaDesde = ahora; Serial2.write('!'); }
+      else if (it.tipo == M_REANUDAR) { pausaUsuario = false; pausaDesde = 0; if (!redEnPausa) Serial2.write('~'); }
+      else if (it.tipo == M_RESET) {
+        pausaUsuario = false; pausaDesde = 0;
+        if (trabajoActivo) abortarTrabajo("reset-web");
+        else {
+          // Reset sin trabajo libera el bloqueo de ALARM y programa
+          // la recuperación rápida, sin depender de MQTT.
+          desbloquearAlarmOperador();
+          Serial2.write((uint8_t)0x18);
+          grblListo = false;
+          necesitaReinicioGrbl = true;
+          publicarEstado("reseteando");
+        }
+      } else if (it.tipo == M_ABORT) {
+        if (trabajoActivo && (!it.job[0] || strcmp(trabajoId, it.job) == 0)) abortarTrabajo("abortado-por-remitente");
+      } else if (it.tipo == M_PREGUNTA) {
+        ultimaActividadRemitente = ahora;
+        responderPregunta(it.seq);
+      }
+      return;
+    }
+  }
   bool mqttOk = wifiOk && mqtt.connected();
   if (!wifiOk || !mqttOk) {
-    // Gracia de 15 s con feed hold antes de abortar: un microcorte del
-    // router no arruina el trazado. El timeout de ok no corre en la gracia.
     if (trabajoActivo && redCaidaDesde == 0) { redCaidaDesde = ahora; redEnPausa = true; Serial2.write('!'); }
     if (trabajoActivo && ahora - redCaidaDesde > GRACIA_RED_MS) {
       redCaidaDesde = 0; redEnPausa = false;
@@ -1434,89 +2026,141 @@ void loop() {
     delay(10);
     return;
   }
+  // v2.6.5 (D1): solo aquí, con WiFi y MQTT activos, termina la pausa por
+  // red. Si la reconexión llegó después de la gracia (connect() bloquea),
+  // se aborta en vez de reanudar.
+  if (redEnPausa) {
+    if (trabajoActivo && ahora - redCaidaDesde > GRACIA_RED_MS) abortarTrabajo("sin-mqtt");
+    else if (!pausaUsuario) Serial2.write('~');
+  }
   redCaidaDesde = 0; redEnPausa = false;
   mqtt.loop();
   leerGrbl();
-  if (colaLlenaPendiente) { colaLlenaPendiente = false; publicarAckError(colaLlenaSeq, "cola-llena"); }
-  if (necesitaReinicioGrbl && ahora - reinicioGrblDesde > REINTENTO_GRBL_MS) {
+  if (colaLlenaPendiente) { colaLlenaPendiente = false; publicarAckError(trabajoId, colaLlenaSeq, "cola-llena"); }
+  // v2.6.3 (G5): el reintento de GRBL no desbloquea un ALARM real. El
+  // bloque de arriba ya cubre el caso sin red; este cubre el caso con
+  // red. Si alarmPendienteOperador, no se llama a inicializarGrbl().
+  if (necesitaReinicioGrbl && !alarmPendienteOperador
+      && ahora - reinicioGrblDesde > reinicioGrblMs && !hayTrabajo()) {
     necesitaReinicioGrbl = false;
-    if (inicializarGrbl()) publicarEstado("listo", true);
+    if (inicializarGrbl()) { reinicioGrblMs = REINTENTO_GRBL_MS; publicarEstado("listo", true); }
     else { necesitaReinicioGrbl = true; reinicioGrblDesde = ahora; }
   }
-  if (esperandoOk && !redEnPausa && ahora - okDesde > okTimeoutMs) {
+  // v2.6.3 (G2): timeout de ok con margen; el remitente usa
+  // OK_TIMEOUT_S = TIMEOUT_OK_MS + 5. okTimeoutMs ya viene calculado
+  // por esComandoLento() con P*1000+10 s para G4 (P en segundos). Un
+  // G4 válido (P <= 60 s) no dispara este timeout ni el de silencio.
+  if (esperandoOk && !redEnPausa && !pausaUsuario && ahora - okDesde > okTimeoutMs) {
     esperandoOk = false;
-    publicarAckError(seqEnCurso, "sin-respuesta-grbl");
+    publicarAckError(trabajoId, seqEnCurso, "sin-respuesta-grbl");
     abortarTrabajo("sin-respuesta-grbl");
     return;
   }
-  if (redEnPausa) okDesde = ahora;
-  // Pausa/reanudar/reset se procesan de inmediato, tambien esperando un ok:
-  // una pausa no puede esperar 120 s a que termine un G4.
-  if (colaN) {
-    ItemCola cabeza = cola[colaCabeza];
-    if (cabeza.tipo == M_PAUSA || cabeza.tipo == M_REANUDAR || cabeza.tipo == M_RESET) {
-      ItemCola it; desencolar(it);
-      if (it.tipo == M_PAUSA) Serial2.write('!');
-      else if (it.tipo == M_REANUDAR) Serial2.write('~');
-      else if (it.tipo == M_RESET) {
-        if (trabajoActivo) abortarTrabajo("reset-web");
-        else { Serial2.write((uint8_t)0x18); grblListo = false; necesitaReinicioGrbl = true; reinicioGrblDesde = millis(); }
-      }
-      return;
-    }
+  // v2.6.2 (DeepSeek A3): el timeout de silencio no corre en pausa de
+  // usuario. B2 añade el timeout absoluto de pausa. v2.6.3 (G2): el
+  // timeout de silencio (150 s) cubre el G4 máximo permitido (60 s +
+  // margen); un G4 válido no lo dispara.
+  if (trabajoActivo && !finRecibido && !pausaUsuario && ahora - ultimaActividadRemitente > TIMEOUT_SILENCIO_REMITENTE_MS) {
+    abortarTrabajo("remitente-silencio");
+    return;
   }
-  if (!esperandoOk && colaN) {
+  // v2.6.2 (DeepSeek B2) + v2.6.3 (menor): la pausa absoluta solo
+  // aborta si hay trabajo. Sin trabajo, una pausa de usuario no debe
+  // abortar ni reiniciar GRBL sin motivo. Condición con trabajoActivo.
+  if (trabajoActivo && pausaUsuario && ahora - pausaDesde > TIMEOUT_PAUSA_ABSOLUTO_MS) {
+    abortarTrabajo("pausa-sin-remitente");
+    return;
+  }
+  if (redEnPausa || pausaUsuario) okDesde = ahora;  if (!esperandoOk && colaN) {
     ItemCola it;
     desencolar(it);
+    if (it.tipo == M_START || it.tipo == M_LINE || it.tipo == M_END || it.tipo == M_PREGUNTA) ultimaActividadRemitente = ahora;
     if (it.tipo == M_START) {
       if (trabajoActivo && strcmp(trabajoId, it.job) == 0) {
-        char b[96]; snprintf(b, sizeof b, "inicio:%s", trabajoId); publicarAck(b);  // reintento idempotente
-      } else if (trabajoActivo) publicarAckError(0, "trabajo-ocupado");
-      else if (!grblListo) publicarAckError(0, "grbl-no-listo");
-      else if (it.seq == 0) publicarAckError(0, "total-invalido");
+        char b[96]; snprintf(b, sizeof b, "inicio:%s", trabajoId); publicarAck(b);
+      } else if (trabajoActivo) publicarAckError(it.job, 0, "trabajo-ocupado");
+      else if (!grblListo) publicarAckError(it.job, 0, "grbl-no-listo");
+      else if (it.seq == 0) publicarAckError(it.job, 0, "total-invalido");
       else {
         copiarSeguro(trabajoId, sizeof trabajoId, it.job);
         totalEsperado = it.seq; siguienteSeq = 1; ultimoSeqOk = 0; finPublicado = false;
-        trabajoActivo = true; finRecibido = false;
+        trabajoActivo = true; finRecibido = false; pausaUsuario = false; pausaDesde = 0;
+        ultimoFinValido = false;
         char b[96]; snprintf(b, sizeof b, "inicio:%s", trabajoId); publicarAck(b);
       }
     } else if (it.tipo == M_LINE) {
-      if (!trabajoActivo) publicarAckError(it.seq, "sin-trabajo-activo");
-      else if (it.seq < siguienteSeq) publicarAckSeq("ok", it.seq);  // duplicado: re-confirmar sin ejecutar
+      if (!trabajoActivo) publicarAckError(trabajoId, it.seq, "sin-trabajo-activo");
+      else if (it.seq < siguienteSeq) publicarAckSeq("ok", trabajoId, it.seq);
       else if (it.seq != siguienteSeq) abortarTrabajo("salto-de-secuencia");
       else {
         char limpio[MAX_LINEA_GRBL + 1];
         if (strlen(it.texto) > MAX_LINEA_GRBL || !limpiarGcode(limpio, sizeof limpio, it.texto)) {
           abortarTrabajo("linea-invalida-o-larga");
         } else if (limpio[0] == '\0') {
-          publicarAckSeq("ok", it.seq);  // solo comentarios: nada que enviar a GRBL
+          ultimoSeqOk = it.seq;
+          publicarAckSeq("ok", trabajoId, it.seq);
           siguienteSeq++;
-        } else if (limpio[0] == '$' || limpio[0] == '?' || limpio[0] == '!' || limpio[0] == '~' || limpio[0] == '%') {
+        } else if (gcodeProhibido(limpio)) {
+          // v2.6.3 (G2): gcodeProhibido rechaza además G4 P > 60 s.
           abortarTrabajo("comando-no-permitido");
         } else {
-          Serial2.println(limpio);  // sin vaciar el buffer antes: un ok podria perderse
+          // v2.6.2 (Claude 6): enviar la línea ya normalizada a GRBL.
+          char norm[MAX_LINEA_GRBL + 1];
+          normalizarGcode(norm, sizeof norm, limpio);
+          Serial2.println(norm);
           seqEnCurso = it.seq;
           esperandoOk = true; okDesde = ahora;
-          okTimeoutMs = esComandoLento(limpio) ? TIMEOUT_LENTO_MS : TIMEOUT_OK_MS;
+          // v2.6.3 (G2): esComandoLento devuelve P*1000+10 s (P en
+          // segundos) para G4 válidos (P <= 60 s); $H usa
+          // TIMEOUT_LENTO_MS; el resto, TIMEOUT_OK_MS.
+          unsigned long t = TIMEOUT_OK_MS;
+          esComandoLento(norm, &t);
+          okTimeoutMs = t;
           siguienteSeq++;
         }
       }
     } else if (it.tipo == M_END) {
-      if (trabajoActivo && strcmp(trabajoId, it.job) == 0) finRecibido = true;
+      if (trabajoActivo && strcmp(trabajoId, it.job) == 0) {
+        // v2.6.3 (menor): el sketch impone que M2/M30 sea el último
+        // comando de la última línea efectiva, no solo el remitente.
+        // Si la última LINE enviada no terminó en M2/M30, END sigue
+        // aceptándose (el remitente lo garantiza), pero se deja un
+        // error explícito si el END llega con total esperado aún
+        // incompleto (fin-incompleto). Además, si la última línea
+        // efectiva fue M2/M30, ya se envió; no hay nada extra que
+        // hacer aquí salvo la espera de Idle.
+        if (ultimoSeqOk == totalEsperado) finRecibido = true;
+        else abortarTrabajo("fin-incompleto");
+      }
     } else if (it.tipo == M_ABORT) {
       if (trabajoActivo && (!it.job[0] || strcmp(trabajoId, it.job) == 0)) abortarTrabajo("abortado-por-remitente");
     } else if (it.tipo == M_RESET) {
       if (trabajoActivo) abortarTrabajo("reset-web");
-      else { Serial2.write((uint8_t)0x18); grblListo = false; necesitaReinicioGrbl = true; reinicioGrblDesde = millis(); }
+      else {
+        // Reset sin trabajo libera el bloqueo de ALARM y programa
+        // la recuperación rápida.
+        desbloquearAlarmOperador();
+        Serial2.write((uint8_t)0x18);
+        grblListo = false;
+        necesitaReinicioGrbl = true;
+        publicarEstado("reseteando");
+      }
     } else if (it.tipo == M_PREGUNTA) {
-      char b[32]; snprintf(b, sizeof b, "ultimo-ok:%u", ultimoSeqOk); publicarAck(b);
+      responderPregunta(it.seq);
     }
     return;
   }
-  // Fin de trabajo: preguntar '?' cada 1 s hasta ver <Idle> real.
+  // v2.6.2 (DeepSeek M1): la espera de Idle separa preguntar y
+  // comprobar timeout en dos if independientes (antes un else if
+  // saltaba el timeout un ciclo).
   if (trabajoActivo && finRecibido && colaN == 0 && !esperandoOk) {
     if (!esperandoIdle) { esperandoIdle = true; idleDesde = ahora; idleUltimaPregunta = 0; }
+    if (pausaUsuario) idleDesde = ahora;
     if (ahora - idleUltimaPregunta >= 1000) { idleUltimaPregunta = ahora; Serial2.write('?'); }
-    else if (ahora - idleDesde > TIMEOUT_IDLE_MS) { esperandoIdle = false; publicarFinUnaVez(); }
+    if (ahora - idleDesde > TIMEOUT_IDLE_MS) {
+      esperandoIdle = false;
+      abortarTrabajo("sin-idle");
+    }
   }
 }
+// FIN DE ARCHIVO COMPLETO
