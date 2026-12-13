@@ -175,6 +175,13 @@ https://github.com/MuseByXerphy/esp32-plotter-bridge/issues
 Describe qué hiciste, qué esperabas y qué pasó. Así queda registrado y se
 puede corregir.
 
+## Hazlo crecer
+
+Si modificas el programa, le añades una integración nueva o corriges algo,
+no dudes en subirlo al repositorio principal con un pull request. El punto
+es que esto vaya creciendo entre todos. Si no sabes si tu cambio encaja,
+abre primero un aviso (issue) y lo platicamos.
+
 ## Límites conocidos
 
 - Broker `test.mosquitto.org:1883` sin auth ni TLS, solo para pruebas. Para
