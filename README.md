@@ -18,6 +18,9 @@ desatendido. No probado en hardware real.**
 - No dejes el plotter funcionando sin supervisión.
 - Este puente **aún no se ha probado en hardware real**: el sketch compila,
   pero eso no sustituye a una prueba física supervisada.
+- La ESP32 **aún no se ha conectado a la CNC Shield V3**: la integración
+  completa está sin probar en la máquina real. Tenlo en cuenta antes de
+  montar la tuya.
 
 ## Qué necesitas (hardware)
 
@@ -162,6 +165,15 @@ pueden descargar desde la página https://musebyxerphy.github.io/ .
 
 - [md2gcode](https://github.com/MuseByXerphy/md2gcode) — proyecto relacionado
   (el endpoint `/api/md2gcode` de este puente está pensado para él).
+
+## Dudas o errores
+
+Si tienes una duda, si algo no te funciona o si encuentras un error en el
+programa, abre un aviso (issue) en este repositorio:
+https://github.com/MuseByXerphy/esp32-plotter-bridge/issues
+
+Describe qué hiciste, qué esperabas y qué pasó. Así queda registrado y se
+puede corregir.
 
 ## Límites conocidos
 
