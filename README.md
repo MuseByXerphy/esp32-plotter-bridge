@@ -10,8 +10,8 @@ el G-code por MQTT y lo reenvía al UNO por Serial2 a 115200 baudios.
 
 ## Aviso de seguridad: léelo antes de conectar nada
 
-**APTO para pruebas reales supervisadas solo sin pluma; NO APTO para uso
-desatendido. No probado en hardware real.**
+**No probado en hardware real. No apto para uso desatendido.**
+Cuando se pruebe, que sea supervisado y sin pluma.
 
 - Antes de cualquier prueba, **verifica el paro físico de la máquina**.
 - Haz las pruebas **sin pluma** y con la máquina a la vista.
@@ -69,9 +69,10 @@ coincide con la fecha de este Arduino.
 
 ## Configuración del broker MQTT
 
-El broker viene vacío a propósito: cada quien usa su propio broker. El
-ejemplo del código apunta a `test.mosquitto.org:1883` **sin auth ni TLS,
-solo para pruebas**. Para uso real, configura un broker privado con
+El broker viene vacío a propósito (`MQTT_BROKER = ""`): cada quien usa su
+propio broker y los brokers públicos están bloqueados salvo que actives el
+flag explícito de pruebas. TLS viene apagado por defecto
+(`USAR_MQTT_TLS 0`). Para uso real, configura un broker privado con
 usuario/clave y TLS (8883).
 
 ## Primer arranque
@@ -98,16 +99,17 @@ redirecciones HTTP: el token no se reenvía a otro destino.
 
 ```bash
 pip install paho-mqtt
-python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
+python3 enviar_gcode.py archivo.gcode --broker TU_BROKER --api-token TU_TOKEN
 ```
 
 ## Funciones del panel y de la API
 
-- **Panel con token.** No hay rutas abiertas. Al primer arranque la ESP32
+- **Panel con token.** Al primer arranque la ESP32
   genera un token por dispositivo, lo guarda en Preferences y lo imprime por
   el monitor serie (también con el comando `token`). Todas las rutas POST y
-  `/api/*` exigen la cabecera `X-Api-Token` (también valen `?token=` o el
-  campo `tok` del formulario). La clave del AP también es aleatoria por
+  `/api/*` exigen la cabecera `X-Api-Token` o la cookie de sesión de
+  `POST /login`; `?token=` y el campo `tok` no se aceptan. `/login`, el
+  portal cautivo y `/` en modo AP responden sin token. La clave del AP también es aleatoria por
   dispositivo y se imprime al arrancar. Sin el token no se puede cambiar el
   WiFi ni controlar el plotter desde la red.
 - **Portal cautivo** con endpoints de detección (`/generate_204`,
@@ -184,8 +186,12 @@ abre primero un aviso (issue) y lo platicamos.
 
 ## Límites conocidos
 
-- Broker `test.mosquitto.org:1883` sin auth ni TLS, solo para pruebas. Para
-  uso real, broker privado con usuario/clave y TLS (8883).
+- El broker viene vacío y el público está bloqueado salvo flag explícito
+  de pruebas; TLS viene apagado (`USAR_MQTT_TLS 0`). Para uso real, broker
+  privado con usuario/clave y TLS (8883).
+- Incompatibilidad conocida: el G-code de md2gcode trae `G92 X0 Y0 Z0` y
+  `enviar_gcode.py` lo rechaza. No quites el `G92` sin revisar antes el
+  origen de coordenadas de la máquina.
 - La clave WiFi se guarda en claro en Preferences (NVS sin cifrado).
 - Sin persistencia del trabajo entre reinicios: si la ESP32 se reinicia a
   mitad de un trabajo, hay que revisar la máquina y volver a empezar.
