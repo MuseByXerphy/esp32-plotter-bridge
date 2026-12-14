@@ -8,7 +8,7 @@ Un puente para mandar G-code desde un servidor por internet hasta el Arduino
 UNO de un plotter casero con GRBL 1.1, pasando por una ESP32. La ESP32 recibe
 el G-code por MQTT y lo reenvía al UNO por Serial2 a 115200 baudios.
 
-## ⚠️ Aviso de seguridad — léelo antes de conectar nada
+## Aviso de seguridad: léelo antes de conectar nada
 
 **APTO para pruebas reales supervisadas solo sin pluma; NO APTO para uso
 desatendido. No probado en hardware real.**
@@ -59,12 +59,12 @@ de pluma, del repositorio https://github.com/bdring/Grbl_Pen_Servo
 (proyecto Buildlog.net, "The Polar Coaster"). Es el software instalado en el
 Arduino de este plotter: reporta `Grbl 1.1f` con fecha de compilación
 `20170801`. La pluma se mueve con **Z** (Z mayor que 0 arriba, Z en 0 o
-menos abajo), no con `M3 S…`; el recorrido del servo se ajusta con dos
+menos abajo), no con `M3 S...`; el recorrido del servo se ajusta con dos
 parámetros en `spindle_control.c:47-48`: `PEN_SERVO_DOWN` (31) y
 `PEN_SERVO_UP` (16). El `.hex` listo para flashear está en
 `firmware/grbl_v1.1f_Pen_Servo.hex`. Todo el detalle está en
 `FIRMWARE_GRBL.md`, incluido el otro candidato (cprezzi/grbl-servo,
-`firmware/grbl_v1.1f_Servo.hex`), que mueve la pluma con `M3 S…` y no
+`firmware/grbl_v1.1f_Servo.hex`), que mueve la pluma con `M3 S...` y no
 coincide con la fecha de este Arduino.
 
 ## Configuración del broker MQTT
@@ -151,19 +151,19 @@ python3 enviar_gcode.py archivo.gcode --api-token TU_TOKEN
 
 ## Archivos del repositorio
 
-- `esp32_plotter_bridge/esp32_plotter_bridge.ino` — sketch para la ESP32
-- `enviar_gcode.py` — remitente en Python (PC/servidor → MQTT → ESP32)
-- `README.md` — este archivo
-- `CONEXIONES.md` y `esquema-conexiones.svg` — esquema de conexiones
-- `FIRMWARE_GRBL.md` — detalle del firmware GRBL del UNO
-- `firmware/grbl_v1.1f_Pen_Servo.hex` — firmware listo para flashear
+- `esp32_plotter_bridge/esp32_plotter_bridge.ino`: sketch para la ESP32
+- `enviar_gcode.py`: remitente en Python (PC/servidor → MQTT → ESP32)
+- `README.md`: este archivo
+- `CONEXIONES.md` y `esquema-conexiones.svg`: esquema de conexiones
+- `FIRMWARE_GRBL.md`: detalle del firmware GRBL del UNO
+- `firmware/grbl_v1.1f_Pen_Servo.hex`: firmware listo para flashear
 
 ## Proyectos relacionados
 
 Este proyecto y los demás de la familia (md2gcode y el expansor de glifos) se
 pueden descargar desde la página https://musebyxerphy.github.io/ .
 
-- [md2gcode](https://github.com/MuseByXerphy/md2gcode) — proyecto relacionado
+- [md2gcode](https://github.com/MuseByXerphy/md2gcode): proyecto relacionado
   (el endpoint `/api/md2gcode` de este puente está pensado para él).
 
 ## Dudas o errores
