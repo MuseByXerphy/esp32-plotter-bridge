@@ -44,9 +44,11 @@ programarlo) o por su jack de barril.
 
 - Cada motor: 4 hilos, A+ A− B+ B−, al header de su eje.
 - Microstepping: jumpers MS1/MS2/MS3 debajo de cada driver.
-- **Ajusta el Vref de cada A4988 con multímetro antes de conectar el
-  motor**: `I = Vref / (8 × Rs)` (Rs suele ser 0,1 Ω o 0,05 Ω según el
-  driver). Un Vref mal puesto quema el motor o el driver.
+- **Ajusta el Vref de cada driver con multímetro antes de conectar el
+  motor**. En A4988: `I = Vref / (8 × Rs)` (Rs suele ser 0,1 Ω o 0,05 Ω
+  según el módulo). En DRV8825 con Rs típico de 0,1 Ω: `I = 2 × Vref`.
+  La fórmula depende de Rs: verifica la hoja de datos de tu módulo.
+  Un Vref mal puesto quema el motor o el driver.
 - El zócalo Z queda vacío: la pluma es servo, no stepper Z. El zócalo A
   sirve para un segundo motor Y (clon, con los jumpers del escudo).
 
